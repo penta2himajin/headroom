@@ -12,8 +12,16 @@ import re
 import sqlite3
 import sys
 import tempfile
+from pathlib import Path
 
-sys.path.insert(0, "/home/sahen/.local/share/uv/tools/headroom-ai/lib/python3.12/site-packages")
+extra_site_packages = os.environ.get("HEADROOM_AI_SITE_PACKAGES")
+if extra_site_packages:
+    sys.path.insert(0, extra_site_packages)
+else:
+    for candidate in sorted(Path.home().glob(".local/share/uv/tools/headroom-ai/lib/python*/site-packages")):
+        sys.path.insert(0, str(candidate))
+        break
+
 from headroom.transforms.compaction_codec import expand_compacted, is_compacted  # noqa: E402
 
 TMP = os.path.join(tempfile.gettempdir(), "headroom-golden")

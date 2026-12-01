@@ -879,8 +879,8 @@ src/main.py:200:x = compute()";
 
     #[test]
     fn detects_build_output() {
-        let build = "   Compiling headroom-core v0.1.0 (/home/sahen/File/Prog/headroom/crates/headroom-core)\n\
-   Compiling headroom-store v0.1.0 (/home/sahen/File/Prog/headroom/crates/headroom-store)\n\
+        let build = "   Compiling headroom-core v0.1.0 (/path/to/headroom/crates/headroom-core)\n\
+   Compiling headroom-store v0.1.0 (/path/to/headroom/crates/headroom-store)\n\
 error[E0432]: unresolved import crate::missing\n\
  --> src/lib.rs:10:5\n\
   |\n\
