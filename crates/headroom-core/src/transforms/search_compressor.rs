@@ -179,23 +179,39 @@ impl SearchCompressor {
 
         let mut out_lines: Vec<String> = Vec::new();
         let mut summaries: Vec<String> = Vec::new();
-        for fi in 0..files_kept {
-            let kept = &final_kept[fi];
-            if self.config.group_by_file {
+        if self.config.group_by_file {
+            for fi in 0..files_kept {
+                let kept = &final_kept[fi];
                 out_lines.push(files[fi].clone());
                 for &mi in kept {
                     let m = &matches[mi];
                     out_lines.push(format!("  {}:{}", m.line_no, m.content));
                 }
-            } else {
-                for &mi in kept {
-                    out_lines.push(matches[mi].raw.clone());
+                if kept.len() < per_file[fi].len() {
+                    let summary = format!("({} of {} matches shown)", kept.len(), per_file[fi].len());
+                    out_lines.push(summary.clone());
+                    summaries.push(summary);
                 }
             }
-            if kept.len() < per_file[fi].len() {
-                let summary = format!("({} of {} matches shown)", kept.len(), per_file[fi].len());
-                out_lines.push(summary.clone());
-                summaries.push(summary);
+        } else {
+            // Ungrouped grep output must retain the original input order even
+            // when matches from different files were interleaved.
+            let mut retained: Vec<usize> = final_kept[..files_kept]
+                .iter()
+                .flat_map(|indices| indices.iter().copied())
+                .collect();
+            retained.sort_unstable();
+            retained.dedup();
+            for mi in retained {
+                out_lines.push(matches[mi].raw.clone());
+            }
+            for fi in 0..files_kept {
+                let kept = &final_kept[fi];
+                if kept.len() < per_file[fi].len() {
+                    let summary = format!("({} of {} matches shown)", kept.len(), per_file[fi].len());
+                    out_lines.push(summary.clone());
+                    summaries.push(summary);
+                }
             }
         }
 
@@ -451,4 +467,30 @@ mod tests {
         let second = compressor.compress(&content, "error content", 2.0);
         assert_eq!(first, second);
     }
+
+    #[test]
+    fn retained_rows_keep_interleaved_input_order() {
+        let mut lines = Vec::new();
+        for i in 1..=8 {
+            lines.push(format!("src/a.rs:{i}:alpha row {i}"));
+            lines.push(format!("src/b.rs:{i}:beta row {i}"));
+        }
+        let content = lines.join("\n");
+        let compressor = SearchCompressor::new(SearchCompressorConfig {
+            max_matches_per_file: 3,
+            ..Default::default()
+        });
+        let result = compressor.compress(&content, "", 1.0);
+        let rows: Vec<&str> = result
+            .compressed
+            .lines()
+            .filter(|line| line.starts_with("src/"))
+            .collect();
+        let positions: Vec<usize> = rows
+            .iter()
+            .map(|row| content.find(row).expect("retained row is byte-for-byte from input"))
+            .collect();
+        assert!(positions.windows(2).all(|w| w[0] < w[1]));
+    }
+
 }

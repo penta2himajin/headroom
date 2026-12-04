@@ -17,7 +17,7 @@ use super::join_lines;
 pub const DEFAULT_MAX_ROWS: usize = 30;
 
 /// Delimiter candidates, tried in priority order.
-const DELIMITERS: [u8; 3] = [b',', b'\t', b'|'];
+const DELIMITERS: [u8; 3] = *b",\t|";
 
 /// Result of a `TabularCompressor::compress` run.
 #[derive(Debug, Clone, PartialEq)]
@@ -47,6 +47,9 @@ pub fn is_tabular(text: &str) -> bool {
         .iter()
         .any(|&delim| consistent_count(&lines, delim).is_some())
     {
+        return true;
+    }
+    if is_fixed_width_table(&lines) {
         return true;
     }
     is_markdown_table(&lines)
@@ -85,6 +88,9 @@ impl TabularCompressor {
             Some(sep_idx) => sep_idx + 1, // header row(s) plus the separator
             None => 1,
         };
+        if has_duplicate_header(content) {
+            return None;
+        }
         let data = &lines[header_len..];
         let budget = max_rows.saturating_sub(header_len);
         if data.len() <= budget {
@@ -92,19 +98,41 @@ impl TabularCompressor {
         }
         let keep_first = budget / 2;
         let keep_last = budget - keep_first;
-        let dropped = data.len() - budget;
+        let mut keep = vec![false; data.len()];
+        for slot in keep.iter_mut().take(keep_first.min(data.len())) {
+            *slot = true;
+        }
+        for slot in keep
+            .iter_mut()
+            .skip(data.len().saturating_sub(keep_last))
+        {
+            *slot = true;
+        }
+        let delimiter = detect_delimiter(content);
+        let first_separator = lines.iter().position(|line| is_markdown_separator(line));
+        for (i, line) in data.iter().enumerate() {
+            if is_protected_data_row(line, delimiter, first_separator, header_len + i) {
+                keep[i] = true;
+            }
+        }
+        let dropped = keep.iter().filter(|kept| !**kept).count();
+        if dropped == 0 {
+            return None;
+        }
 
         let mut out: Vec<String> = lines[..header_len]
             .iter()
             .map(|line| (*line).to_string())
             .collect();
-        out.extend(data[..keep_first].iter().map(|line| (*line).to_string()));
-        out.push(format!("... ({dropped} rows elided)"));
-        out.extend(
-            data[data.len() - keep_last..]
-                .iter()
-                .map(|line| (*line).to_string()),
-        );
+        let mut elision_written = false;
+        for (i, line) in data.iter().enumerate() {
+            if keep[i] {
+                out.push((*line).to_string());
+            } else if !elision_written {
+                out.push(format!("... ({dropped} rows elided)"));
+                elision_written = true;
+            }
+        }
 
         let mut compressed = join_lines(&out, content);
         compressed.push_str(&ccr::elided_marker(
@@ -115,10 +143,110 @@ impl TabularCompressor {
 
         Some(TabularResult {
             rows_total: lines.len(),
-            rows_kept: header_len + keep_first + keep_last,
+            rows_kept: header_len + keep.iter().filter(|kept| **kept).count(),
             compressed,
         })
     }
+}
+
+/// Split a fixed-width row on column boundaries derived from the header's
+/// runs of two or more spaces. Values may themselves contain single spaces;
+/// they are never split naively on every double-space inside the row.
+pub fn split_fixed_width_row(header: &str, row: &str) -> Vec<String> {
+    let mut starts = vec![0usize];
+    let bytes = header.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b' ' {
+            let start = i;
+            while i < bytes.len() && bytes[i] == b' ' {
+                i += 1;
+            }
+            if i - start >= 2 {
+                starts.push(i);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    if starts.len() == 1 {
+        return vec![row.trim().to_string()];
+    }
+    let mut out = Vec::new();
+    for idx in 0..starts.len() {
+        let start = starts[idx];
+        let end = starts.get(idx + 1).copied().unwrap_or(row.len()).min(row.len());
+        out.push(row.get(start.min(end)..end).unwrap_or("").trim().to_string());
+    }
+    out
+}
+
+fn is_fixed_width_table(lines: &[&str]) -> bool {
+    if lines.len() < 3 {
+        return false;
+    }
+    let header = lines[0];
+    let bytes = header.as_bytes();
+    let mut gutters = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b' ' {
+            let start = i;
+            while i < bytes.len() && bytes[i] == b' ' {
+                i += 1;
+            }
+            if i - start >= 2 {
+                gutters += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    gutters >= 2
+}
+
+fn header_fields(content: &str) -> Vec<String> {
+    let Some(header) = content.lines().find(|line| !line.trim().is_empty()) else {
+        return Vec::new();
+    };
+    let trimmed = header.trim();
+    if trimmed.starts_with('|') && trimmed.ends_with('|') {
+        return trimmed
+            .trim_matches('|')
+            .split('|')
+            .map(|field| field.trim().to_string())
+            .collect();
+    }
+    match detect_delimiter(content) {
+        Some(b',') => header.split(',').map(|f| f.trim().to_string()).collect(),
+        Some(b'\t') => header.split('\t').map(|f| f.trim().to_string()).collect(),
+        Some(b'|') => header.split('|').map(|f| f.trim().to_string()).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn has_duplicate_header(content: &str) -> bool {
+    let fields = header_fields(content);
+    let mut seen = std::collections::HashSet::new();
+    fields.iter().any(|field| !seen.insert(field.to_string()))
+}
+
+fn is_protected_data_row(
+    line: &str,
+    delimiter: Option<u8>,
+    first_separator: Option<usize>,
+    absolute_index: usize,
+) -> bool {
+    if line.trim().is_empty() {
+        return true;
+    }
+    if matches!(delimiter, Some(b',')) {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() && trimmed.bytes().all(|b| b == b',') {
+            return true;
+        }
+    }
+    first_separator.is_some_and(|sep| absolute_index != sep && is_markdown_separator(line))
 }
 
 /// The non-blank lines of `text`.
@@ -205,8 +333,8 @@ mod tests {
     #[test]
     fn compresses_tsv() {
         let content = "a\tb\tc\n1\t2\t3\n4\t5\t6\n7\t8\t9\n10\t11\t12\n13\t14\t15\n16\t17\t18\n";
-        assert!(is_tabular(&content));
-        assert_eq!(detect_delimiter(&content), Some(b'\t'));
+        assert!(is_tabular(content));
+        assert_eq!(detect_delimiter(content), Some(b'\t'));
 
         let result = TabularCompressor.compress(content, 4).unwrap();
         assert_eq!(result.rows_total, 7);
@@ -236,9 +364,66 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_header_names_pass_through_verbatim() {
+        let mut content = String::from("id,name,id\n");
+        for i in 0..20 {
+            content.push_str(&format!("{i},row{i},{i}\n"));
+        }
+        assert!(TabularCompressor.compress(&content, 8).is_none());
+    }
+
+    #[test]
+    fn interior_blank_and_empty_csv_rows_survive_elision() {
+        let mut content = String::from("id,name,value\n");
+        for i in 0..20 {
+            if i == 8 {
+                content.push('\n');
+            }
+            if i == 9 {
+                content.push_str(",,\n");
+            }
+            content.push_str(&format!("{i},row{i},{i}00\n"));
+        }
+        let result = TabularCompressor.compress(&content, 8).unwrap();
+        let blank_pos = result.compressed.find("\n\n");
+        assert!(blank_pos.is_some(), "interior blank row missing: {}", result.compressed);
+        assert!(result.compressed.contains(",,"), "empty CSV record missing");
+    }
+
+    #[test]
+    fn separator_like_markdown_data_rows_are_preserved() {
+        let mut content = String::from("| id | marker |\n|---|---|\n");
+        for i in 0..15 {
+            if i == 7 {
+                content.push_str("| --- | --- |\n");
+            }
+            content.push_str(&format!("| {i} | value{i} |\n"));
+        }
+        let result = TabularCompressor.compress(&content, 7).unwrap();
+        assert!(result.compressed.contains("| --- | --- |"));
+    }
+
+    #[test]
+    fn fixed_width_tables_use_header_column_boundaries() {
+        let header = "NAME        STATUS       OWNER";
+        let row = "api server  healthy      platform team";
+        assert_eq!(
+            split_fixed_width_row(header, row),
+            vec!["api server", "healthy", "platform team"]
+        );
+        let content = format!(
+            "{header}\n{}\n{}\n{}\n",
+            row,
+            "worker      degraded     infra team",
+            "database    healthy      data team"
+        );
+        assert!(is_tabular(&content));
+    }
+
+    #[test]
     fn small_table_passes_through() {
         let content = "a,b,c\n1,2,3\n4,5,6\n";
-        assert!(is_tabular(&content));
+        assert!(is_tabular(content));
         assert!(TabularCompressor.compress(content, DEFAULT_MAX_ROWS).is_none());
     }
 

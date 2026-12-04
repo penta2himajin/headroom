@@ -109,7 +109,9 @@ fn collect_texts(message: &Value, seen: &mut Vec<String>) {
 
 /// True when the text is long enough and appeared verbatim earlier.
 fn is_duplicate(text: &str, seen: &[String]) -> bool {
-    text.chars().count() >= MIN_DUP_CHARS && seen.iter().any(|earlier| earlier.contains(text))
+    text.chars().count() >= MIN_DUP_CHARS
+        && duplicate_marker(text).len() < text.len()
+        && seen.iter().any(|earlier| earlier.contains(text))
 }
 
 /// The in-context pointer note replacing a duplicated tool output.
@@ -230,4 +232,25 @@ mod tests {
         let messages = vec![tool_result_msg(&text), tool_result_msg(&text)];
         assert_eq!(dedupe_messages(&messages), dedupe_messages(&messages));
     }
+
+    #[test]
+    fn huge_digit_runs_do_not_disable_dedup() {
+        let mut text = "9".repeat(5000);
+        text.push_str(": ");
+        text.push_str(&"payload ".repeat(40));
+        let messages = vec![tool_result_msg(&text), tool_result_msg(&text)];
+        let out = dedupe_messages(&messages);
+        assert_eq!(out[0], messages[0]);
+        assert!(out[1]["content"][0]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Duplicate of earlier tool output"));
+    }
+
+    #[test]
+    fn duplicate_replacement_never_grows_content() {
+        let text = "alpha ".repeat(60);
+        assert!(duplicate_marker(&text).len() < text.len());
+    }
+
 }

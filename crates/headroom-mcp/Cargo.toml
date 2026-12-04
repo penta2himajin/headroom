@@ -12,3 +12,8 @@ headroom-store = { path = "../headroom-store" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 anyhow = { workspace = true }
+axum = { workspace = true }
+tokio = { workspace = true }
+# Proxy-store retrieval fallback in server.rs (async client driven by a
+# dedicated current-thread runtime; no `blocking` feature needed).
+reqwest = { workspace = true }

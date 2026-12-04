@@ -16,9 +16,20 @@ impl Metrics {
 
     /// Increment a counter series. Labels become part of the series key.
     pub fn inc(&self, name: &str, labels: &[(&str, &str)]) {
+        self.add(name, labels, 1);
+    }
+
+    /// Add an arbitrary amount to a counter series.
+    pub fn add(&self, name: &str, labels: &[(&str, &str)], amount: u64) {
         let key = series_key(name, labels);
         let mut counters = self.counters.lock().unwrap();
-        *counters.entry(key).or_insert(0) += 1;
+        *counters.entry(key).or_insert(0) += amount;
+    }
+
+    /// Read one unlabelled counter (diagnostics and /stats).
+    pub fn get(&self, name: &str) -> u64 {
+        let counters = self.counters.lock().unwrap();
+        counters.get(&series_key(name, &[])).copied().unwrap_or(0)
     }
 
     /// Render the registry in Prometheus text format, grouped by metric

@@ -13,6 +13,7 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
+use regex::Regex;
 use serde_json::{Map, Value};
 
 use crate::ccr;
@@ -90,6 +91,12 @@ pub struct SmartCrusherConfig {
     pub compaction_min_buckets: usize,
     /// Reserved for the compaction codec (owned by `crate::compaction`).
     pub compaction_max_buckets: usize,
+    /// Opt-in audit mode: rows matching `protected_patterns` must survive.
+    pub audit_safe: bool,
+    /// Regex patterns matched against unescaped row keys and string values.
+    pub protected_patterns: Vec<String>,
+    /// When protected rows cannot all survive, return the original unchanged.
+    pub fail_closed_on_protected_loss: bool,
 }
 
 impl Default for SmartCrusherConfig {
@@ -115,6 +122,9 @@ impl Default for SmartCrusherConfig {
             compaction_max_flatten_inner_keys: 6,
             compaction_min_buckets: 2,
             compaction_max_buckets: 8,
+            audit_safe: false,
+            protected_patterns: Vec::new(),
+            fail_closed_on_protected_loss: true,
         }
     }
 }
@@ -167,6 +177,39 @@ impl CrushResult {
     }
 }
 
+fn protected_row_mask(items: &[Value], config: &SmartCrusherConfig) -> Vec<bool> {
+    if !config.audit_safe || config.protected_patterns.is_empty() {
+        return vec![false; items.len()];
+    }
+    let patterns: Vec<Regex> = config
+        .protected_patterns
+        .iter()
+        .filter_map(|pattern| Regex::new(pattern).ok())
+        .collect();
+    items
+        .iter()
+        .map(|item| {
+            let mut haystacks: Vec<String> = Vec::new();
+            if let Some(obj) = item.as_object() {
+                haystacks.extend(obj.keys().cloned());
+            }
+            haystacks.extend(string_leaves(item).into_values());
+            patterns
+                .iter()
+                .any(|pattern| haystacks.iter().any(|text| pattern.is_match(text)))
+        })
+        .collect()
+}
+
+fn query_terms_exact(query: &str) -> Vec<String> {
+    query
+        .split_whitespace()
+        .map(|term| term.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '-' && c != '.'))
+        .filter(|term| !term.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
 impl SmartCrusher {
     /// Creates a crusher with the given configuration.
     pub fn new(config: SmartCrusherConfig) -> Self {
@@ -186,13 +229,16 @@ impl SmartCrusher {
         if estimate_tokens(original_json.chars().count()) < self.config.min_tokens_to_crush {
             return CrushResult::passthrough(items);
         }
-        if let Some(result) = self.try_compaction(items, &original_json) {
-            return result;
+        let protected = protected_row_mask(items, &self.config);
+        if !protected.iter().any(|p| *p) {
+            if let Some(result) = self.try_compaction(items, &original_json) {
+                return result;
+            }
         }
         if self.config.lossless_only {
             return CrushResult::passthrough(items);
         }
-        self.lossy_crush(items, &original_json, query, bias)
+        self.lossy_crush(items, &original_json, query, bias, &protected)
     }
 
     /// Lossless-first: the `[N]{schema}` CSV densification when it saves enough.
@@ -230,6 +276,7 @@ impl SmartCrusher {
         original_json: &str,
         query: &str,
         bias: f64,
+        protected: &[bool],
     ) -> CrushResult {
         let n = items.len();
         let texts: Vec<String> = items.iter().map(to_json_string).collect();
@@ -269,6 +316,16 @@ impl SmartCrusher {
             }
             score += anomaly[i];
             score += bias * RELEVANCE_WEIGHT * relevance[i];
+            let lower_text = texts[i].to_ascii_lowercase();
+            if query_terms_exact(query)
+                .iter()
+                .any(|term| lower_text.contains(term))
+            {
+                score += RELEVANCE_WEIGHT;
+            }
+            if protected.get(i).copied().unwrap_or(false) {
+                score += 1_000_000.0;
+            }
             if self.config.preserve_change_points
                 && i > 0
                 && string_maps_differ(&string_maps[i - 1], &string_maps[i])
@@ -290,6 +347,13 @@ impl SmartCrusher {
             .collect();
         // Emit survivors in original array order.
         keep.sort_unstable();
+        let protected_missing = protected
+            .iter()
+            .enumerate()
+            .any(|(i, is_protected)| *is_protected && !keep.contains(&i));
+        if protected_missing && self.config.fail_closed_on_protected_loss {
+            return CrushResult::passthrough(items);
+        }
 
         let mut kept_values: Vec<Value> = keep.iter().map(|&i| items[i].clone()).collect();
         let mut blob_stash = Map::new();
@@ -738,7 +802,7 @@ mod tests {
 
     #[test]
     fn opaque_blobs_are_offloaded() {
-        let blob: String = std::iter::repeat("Abc123+/").take(150).collect(); // 1200 chars
+        let blob: String = "Abc123+/".repeat(150); // 1200 chars
         let items = vec![
             json!({"id": 0, "msg": "plain object zero"}),
             json!({"id": 1, "msg": "plain object one"}),
@@ -772,4 +836,50 @@ mod tests {
         let second = crusher.crush_array(&items, "record timeout", 2.0);
         assert_eq!(first, second);
     }
+
+    #[test]
+    fn protected_audit_rows_survive_verbatim() {
+        let mut items = object_records(30);
+        items[12] = json!({"id": 12, "msg": "audit required secret-scan finding"});
+        let crusher = SmartCrusher::new(SmartCrusherConfig {
+            max_items_after_crush: 4,
+            audit_safe: true,
+            protected_patterns: vec!["secret-scan".to_string()],
+            ..Default::default()
+        });
+        let result = crusher.crush_array(&items, "", 1.0);
+        assert_ne!(result.strategy, STRATEGY_PASSTHROUGH);
+        assert!(result.compressed.to_string().contains("secret-scan"));
+    }
+
+    #[test]
+    fn protected_loss_can_fail_closed_to_original() {
+        let mut items = object_records(10);
+        for (i, item) in items.iter_mut().enumerate().take(6) {
+            *item = json!({"id": i, "msg": format!("audit protected row {i}")});
+        }
+        let crusher = SmartCrusher::new(SmartCrusherConfig {
+            max_items_after_crush: 2,
+            audit_safe: true,
+            protected_patterns: vec!["audit protected".to_string()],
+            fail_closed_on_protected_loss: true,
+            ..Default::default()
+        });
+        let result = crusher.crush_array(&items, "", 1.0);
+        assert_eq!(result.strategy, STRATEGY_PASSTHROUGH);
+        assert!(!result.was_modified);
+    }
+
+    #[test]
+    fn query_identifier_terms_are_retained() {
+        let mut items = object_records(25);
+        items[11] = json!({"id": 11, "msg": "status for tenant_alpha-42 endpoint"});
+        let crusher = SmartCrusher::new(SmartCrusherConfig {
+            max_items_after_crush: 4,
+            ..Default::default()
+        });
+        let result = crusher.crush_array(&items, "tenant_alpha-42", 1.0);
+        assert!(result.compressed.to_string().contains("tenant_alpha-42"));
+    }
+
 }

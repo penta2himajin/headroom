@@ -37,6 +37,10 @@ impl RateLimiter {
     pub fn check(&self, est_tokens: i64, now_ms: i64) -> RateDecision {
         let mut state = self.state.lock().unwrap();
         evict(&mut state.window, now_ms);
+        // A configured zero is a hard zero quota, not an unlimited limit (#160).
+        if self.rpm == Some(0) || self.tpm == Some(0) {
+            return RateDecision::Limited { retry_after_secs: 60 };
+        }
         let requests = state.window.len() as u64;
         let tokens: i64 = state.window.iter().map(|(_, t)| *t).sum();
         if let Some(rpm) = self.rpm {
@@ -50,6 +54,15 @@ impl RateLimiter {
             }
         }
         RateDecision::Allow
+    }
+
+    /// Atomically check and record the estimated tokens for this request.
+    pub fn check_and_record(&self, est_tokens: i64, now_ms: i64) -> RateDecision {
+        let decision = self.check(est_tokens, now_ms);
+        if decision == RateDecision::Allow {
+            self.record(est_tokens, now_ms);
+        }
+        decision
     }
 
     /// Record an actual request (tokens actually used).
@@ -85,6 +98,19 @@ mod tests {
     fn none_limits_always_allow() {
         let rl = RateLimiter::new(None, None);
         assert_eq!(rl.check(1_000_000, 0), RateDecision::Allow);
+    }
+
+    #[test]
+    fn zero_limits_are_never_unlimited() {
+        assert!(matches!(RateLimiter::new(Some(0), None).check(0, 0), RateDecision::Limited { .. }));
+        assert!(matches!(RateLimiter::new(None, Some(0)).check(0, 0), RateDecision::Limited { .. }));
+    }
+
+    #[test]
+    fn check_and_record_uses_real_tokens() {
+        let rl = RateLimiter::new(None, Some(100));
+        assert_eq!(rl.check_and_record(80, 0), RateDecision::Allow);
+        assert!(matches!(rl.check_and_record(30, 1), RateDecision::Limited { .. }));
     }
 
     #[test]

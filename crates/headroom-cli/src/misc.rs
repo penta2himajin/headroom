@@ -153,7 +153,7 @@ mod tests {
 }
 /// Deploy: turnkey — write the unit, init claude, print next steps.
 pub fn deploy(port: u16) -> Result<()> {
-    let path = crate::install::write_unit(port, "deploy")?;
+    let path = crate::install::write_unit(port, "127.0.0.1", "deploy", &[])?;
     println!("unit written: {}", path.display());
     let note = crate::install::init_client("claude", port)?;
     println!("claude init: {note}");

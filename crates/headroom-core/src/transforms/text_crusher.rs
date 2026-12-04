@@ -10,7 +10,7 @@
 use std::cmp::Ordering;
 use std::collections::HashSet;
 
-use super::{estimate_tokens, tokenize, Bm25Index};
+use super::{estimate_tokens, Bm25Index};
 
 /// Cue words that raise a segment's salience score.
 const CUE_WORDS: &[&str] = &[
@@ -120,8 +120,8 @@ impl TextCrusher {
         let lengths: Vec<usize> = trimmed.iter().map(|s| s.chars().count()).collect();
         let total_chars: usize = lengths.iter().sum();
 
-        let query = tokenize(context);
-        let docs: Vec<Vec<String>> = trimmed.iter().map(|s| tokenize(s)).collect();
+        let query = tokenize_cjk_aware(context);
+        let docs: Vec<Vec<String>> = trimmed.iter().map(|s| tokenize_cjk_aware(s)).collect();
         let relevance = Bm25Index::new(docs.clone()).normalized_scores(&query);
 
         let mut scores = vec![0.0; total_segments];
@@ -209,7 +209,7 @@ fn split_sentences(content: &str) -> Vec<String> {
     let mut current = String::new();
     for ch in content.chars() {
         current.push(ch);
-        if matches!(ch, '.' | '!' | '?' | '。' | '！' | '？') {
+        if matches!(ch, '.' | '!' | '?' | '\n' | '。' | '！' | '？') {
             segments.push(std::mem::take(&mut current));
         }
     }
@@ -247,6 +247,62 @@ fn merge_short(segments: Vec<String>, min_chars: usize) -> Vec<String> {
         }
     }
     merged
+}
+
+/// Tokenizes prose into lowercase ASCII words plus CJK bigrams.
+///
+/// ASCII words keep the historical `[a-zA-Z0-9_]+` behavior. Dense-script
+/// runs contribute character bigrams (or one character for a one-character
+/// run), which gives BM25 and shingling real identity for Japanese, Chinese
+/// and Korean text instead of an empty token set.
+fn tokenize_cjk_aware(text: &str) -> Vec<String> {
+    fn is_dense(c: char) -> bool {
+        matches!(c,
+            '\u{1100}'..='\u{11ff}'
+            | '\u{3000}'..='\u{303f}'
+            | '\u{3040}'..='\u{30ff}'
+            | '\u{3400}'..='\u{4dbf}'
+            | '\u{4e00}'..='\u{9fff}'
+            | '\u{ac00}'..='\u{d7af}'
+            | '\u{f900}'..='\u{faff}'
+            | '\u{ff00}'..='\u{ffef}'
+            | '\u{20000}'..='\u{2a6df}')
+    }
+
+    fn flush_ascii(buf: &mut String, out: &mut Vec<String>) {
+        if !buf.is_empty() {
+            out.push(std::mem::take(buf).to_lowercase());
+        }
+    }
+    fn flush_cjk(buf: &mut Vec<char>, out: &mut Vec<String>) {
+        if buf.len() == 1 {
+            out.push(buf[0].to_string());
+        } else {
+            for pair in buf.windows(2) {
+                out.push(pair.iter().collect());
+            }
+        }
+        buf.clear();
+    }
+
+    let mut out = Vec::new();
+    let mut ascii = String::new();
+    let mut cjk = Vec::new();
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            flush_cjk(&mut cjk, &mut out);
+            ascii.push(ch);
+        } else if is_dense(ch) {
+            flush_ascii(&mut ascii, &mut out);
+            cjk.push(ch);
+        } else {
+            flush_ascii(&mut ascii, &mut out);
+            flush_cjk(&mut cjk, &mut out);
+        }
+    }
+    flush_ascii(&mut ascii, &mut out);
+    flush_cjk(&mut cjk, &mut out);
+    out
 }
 
 /// Cue-word, digit and length salience of a segment, normalized to `[0, 1]`.
@@ -397,6 +453,50 @@ mod tests {
         let result = crusher().compress(content, "", Some(0.5));
         assert_eq!(result.total_segments, 2, "Hi there. + Ok. must merge");
         assert_eq!(result.compressed, content);
+    }
+
+    #[test]
+    fn cjk_sentences_are_not_collapsed_as_empty_near_duplicates() {
+        let segments = [
+            "東京の交通網は朝の時間帯に大変混雑する。",
+            "大阪の地下鉄は観光客にとって使いやすい。",
+            "札幌の雪景色は毎年多くの人を引きつける。",
+            "福岡の屋台料理は夜の街で人気がある。",
+            "京都の寺巡りは春と秋に特に好まれる。",
+            "横浜の港には大型船が定期的に入港する。",
+        ];
+        let content = segments.join("\n");
+        let result = crusher().compress(&content, "交通 地下鉄 雪 屋台 寺 港", Some(0.5));
+        assert_eq!(result.total_segments, 6);
+        assert!(
+            result.kept_segments >= 3,
+            "distinct CJK sentences must not collapse to one: {result:?}"
+        );
+    }
+
+    #[test]
+    fn cjk_context_terms_select_relevant_sentences() {
+        let segments = [
+            "猫は静かな窓辺で眠っている。",
+            "犬は広い庭で元気に走っている。",
+            "鳥は朝日の中で高く鳴いている。",
+            "馬は開けた草原を自由に進んでいる。",
+            "魚は透明な川の流れに沿って泳ぐ。",
+            "兎は柔らかな草の影に隠れている。",
+        ];
+        let content = segments.join("\n");
+        let result = crusher().compress(&content, "透明な川で泳ぐ魚", Some(0.2));
+        assert!(
+            result.compressed.contains("魚は透明な川"),
+            "CJK BM25 relevance lost the fish sentence: {}",
+            result.compressed
+        );
+    }
+
+    #[test]
+    fn newline_is_a_sentence_boundary() {
+        assert_eq!(split_sentences("first line\nsecond line").len(), 2);
+        assert_eq!(split_sentences("一行目\n二行目").len(), 2);
     }
 
     #[test]

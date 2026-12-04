@@ -180,9 +180,8 @@ pub fn protect_tags(text: &str, compress_tagged_content: bool) -> (String, Vec<(
             out.push_str(&text[start..i]);
             continue;
         }
-        if let Some((name, tag_end)) = parse_open_tag(bytes, i) {
+        if let Some((name, tag_end, self_closing)) = parse_open_tag(bytes, i) {
             if !is_html_tag(&name) {
-                let self_closing = bytes[tag_end - 2] == b'/';
                 if self_closing || compress_tagged_content {
                     let placeholder =
                         take_block(&mut blocks, &mut next_id, &prefix, &text[i..tag_end]);
@@ -190,9 +189,7 @@ pub fn protect_tags(text: &str, compress_tagged_content: bool) -> (String, Vec<(
                     i = tag_end;
                     continue;
                 }
-                let close_needle = format!("</{}>", name);
-                if let Some(rel) = text[tag_end..].find(close_needle.as_str()) {
-                    let close_end = tag_end + rel + close_needle.len();
+                if let Some(close_end) = find_matching_close(bytes, tag_end, &name) {
                     let placeholder =
                         take_block(&mut blocks, &mut next_id, &prefix, &text[i..close_end]);
                     out.push_str(&placeholder);
@@ -224,11 +221,26 @@ pub fn protect_tags(text: &str, compress_tagged_content: bool) -> (String, Vec<(
 /// from the compressed text means the compressor dropped it: that block is
 /// discarded and its original tag bytes are NOT re-injected anywhere.
 pub fn restore_tags(text: &str, blocks: &[(String, String)]) -> String {
-    let mut out = text.to_string();
-    for (placeholder, original) in blocks {
-        if out.contains(placeholder.as_str()) {
-            out = out.replace(placeholder.as_str(), original);
+    if blocks.is_empty() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < text.len() {
+        if text[i..].starts_with("{{HEADROOM_TAG_") {
+            if let Some(rel_end) = text[i..].find("}}") {
+                let end = i + rel_end + 2;
+                let candidate = &text[i..end];
+                if let Some((_, original)) = blocks.iter().find(|(placeholder, _)| placeholder == candidate) {
+                    out.push_str(original);
+                    i = end;
+                    continue;
+                }
+            }
         }
+        let ch_len = text[i..].chars().next().map(char::len_utf8).unwrap_or(0);
+        out.push_str(&text[i..i + ch_len]);
+        i += ch_len;
     }
     out
 }
@@ -260,7 +272,7 @@ fn take_block(
 ///
 /// Returns the tag name and the byte index just past the closing '>'.
 /// Bails on a nested '<' before the tag closes (malformed markup).
-fn parse_open_tag(bytes: &[u8], start: usize) -> Option<(String, usize)> {
+fn parse_open_tag(bytes: &[u8], start: usize) -> Option<(String, usize, bool)> {
     let mut j = start + 1;
     if j >= bytes.len() || !bytes[j].is_ascii_alphabetic() {
         return None;
@@ -272,16 +284,76 @@ fn parse_open_tag(bytes: &[u8], start: usize) -> Option<(String, usize)> {
         j += 1;
     }
     let name = std::str::from_utf8(&bytes[name_start..j]).ok()?.to_string();
+    let mut quote = None::<u8>;
     while j < bytes.len() && bytes[j] != b'>' {
-        if bytes[j] == b'<' {
-            return None;
+        match quote {
+            Some(q) if bytes[j] == q => quote = None,
+            None if bytes[j] == b'\'' || bytes[j] == b'"' => quote = Some(bytes[j]),
+            None if bytes[j] == b'<' => return None,
+            _ => {}
         }
         j += 1;
     }
     if j >= bytes.len() {
         return None;
     }
-    Some((name, j + 1))
+    let self_closing = j > start + 1
+        && bytes[j - 1] == b'/'
+        && !slash_is_unquoted_value(&bytes[start + 1..j - 1]);
+    Some((name, j + 1, self_closing))
+}
+
+/// True when a slash just before `>` is the tail of an unquoted attribute
+/// value rather than a self-closing marker.
+fn slash_is_unquoted_value(tag_body: &[u8]) -> bool {
+    let mut quote = None::<u8>;
+    let mut last_eq = None::<usize>;
+    let mut last_ws = 0usize;
+    for (idx, &byte) in tag_body.iter().enumerate() {
+        match quote {
+            Some(q) if byte == q => quote = None,
+            None if byte == b'\'' || byte == b'"' => quote = Some(byte),
+            None if byte == b'=' => last_eq = Some(idx),
+            None if byte.is_ascii_whitespace() => last_ws = idx + 1,
+            _ => {}
+        }
+    }
+    match (last_eq, tag_body.len().checked_sub(1)) {
+        (Some(eq), Some(end)) => quote.is_none() && eq >= last_ws && end > eq,
+        _ => false,
+    }
+}
+
+/// Finds the end of the close tag matching `name`, accounting for nested
+/// open/close pairs of the same tag. Returns the byte index just after the
+/// matching close tag.
+fn find_matching_close(bytes: &[u8], mut i: usize, name: &str) -> Option<usize> {
+    let mut depth = 1usize;
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if let Some((open_name, end, self_closing)) = parse_open_tag(bytes, i) {
+            if open_name == name && !self_closing {
+                depth += 1;
+            }
+            i = end;
+            continue;
+        }
+        if let Some((close_name, end)) = parse_close_tag(bytes, i) {
+            if close_name == name {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(end);
+                }
+            }
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Parse '</name>' starting at 'start' (bytes[start] == '<').
@@ -459,6 +531,37 @@ mod tests {
         let (_, blocks) = protect_tags("<t>x</t>", false);
         let compressed = "{{HEADROOM_TAG_1}} and {{HEADROOM_TAG_1}}";
         assert_eq!(restore_tags(compressed, &blocks), "<t>x</t> and <t>x</t>");
+    }
+
+    #[test]
+    fn nested_same_name_tags_keep_outer_block_open() {
+        let text = "<outer>a <outer>b</outer> c</outer> tail";
+        let (cleaned, blocks) = protect_tags(text, false);
+        assert_eq!(cleaned, "{{HEADROOM_TAG_1}} tail");
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].1, "<outer>a <outer>b</outer> c</outer>");
+        assert_eq!(restore_tags(&cleaned, &blocks), text);
+    }
+
+    #[test]
+    fn slash_inside_unquoted_attribute_is_not_self_closing() {
+        let text = "<x href=https://example.com/path>body</x>";
+        let (cleaned, blocks) = protect_tags(text, false);
+        assert_eq!(cleaned, "{{HEADROOM_TAG_1}}");
+        assert_eq!(blocks[0].1, text);
+        // A slash that is clearly a self-closing marker still self-closes.
+        let (cleaned, blocks) = protect_tags("<x href=https://example.com/path />", false);
+        assert_eq!(cleaned, "{{HEADROOM_TAG_1}}");
+        assert_eq!(blocks[0].1, "<x href=https://example.com/path />");
+    }
+
+    #[test]
+    fn restore_is_single_pass_and_does_not_expand_reinserted_placeholders() {
+        let blocks = vec![
+            ("{{HEADROOM_TAG_1}}".to_string(), "{{HEADROOM_TAG_2}}".to_string()),
+            ("{{HEADROOM_TAG_2}}".to_string(), "final".to_string()),
+        ];
+        assert_eq!(restore_tags("{{HEADROOM_TAG_1}}", &blocks), "{{HEADROOM_TAG_2}}");
     }
 
     #[test]

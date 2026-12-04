@@ -90,6 +90,7 @@ enum BodyKind {
 struct Hunk {
     header: String,
     body: Vec<(BodyKind, String)>,
+    combined: bool,
 }
 
 /// One file section: header lines plus hunks.
@@ -268,6 +269,7 @@ fn parse_diff(lines: &[&str]) -> (Vec<String>, Vec<FileSection>) {
             section.hunks.push(Hunk {
                 header: line.to_string(),
                 body: Vec::new(),
+                combined: line.starts_with("@@@"),
             });
             in_hunk = true;
         } else if !in_hunk
@@ -284,7 +286,7 @@ fn parse_diff(lines: &[&str]) -> (Vec<String>, Vec<FileSection>) {
         } else if in_hunk {
             let section = current.as_mut().expect("section exists while in hunk");
             let hunk = section.hunks.last_mut().expect("open hunk");
-            hunk.body.push((classify_body_line(line), line.to_string()));
+            hunk.body.push((classify_body_line(line, hunk.combined), line.to_string()));
         } else if let Some(section) = current.as_mut() {
             section.header.push(line.to_string());
         } else {
@@ -301,7 +303,16 @@ fn flush_section(current: &mut Option<FileSection>, sections: &mut Vec<FileSecti
     }
 }
 
-fn classify_body_line(line: &str) -> BodyKind {
+fn classify_body_line(line: &str, combined: bool) -> BodyKind {
+    if combined {
+        let prefix: String = line.chars().take(2).collect();
+        if prefix.contains('+') {
+            return BodyKind::Addition;
+        }
+        if prefix.contains('-') {
+            return BodyKind::Deletion;
+        }
+    }
     if line.starts_with('+') {
         BodyKind::Addition
     } else if line.starts_with('-') {
@@ -567,10 +578,39 @@ mod tests {
     }
 
     #[test]
+    fn orphaned_plus_plus_line_does_not_panic_or_create_a_section() {
+        let content = "+++ b/lonely.rs\njust text\n";
+        let result = DiffCompressor::default().compress(content, "");
+        assert_eq!(result.compressed, content);
+        assert_eq!(result.files_affected, 0);
+    }
+
+    #[test]
+    fn combined_diff_changes_against_later_parents_are_preserved() {
+        let mut lines = vec![
+            "diff --combined f.txt".to_string(),
+            "@@@ -1,10 -1,10 +1,10 @@@".to_string(),
+        ];
+        for i in 0..12 {
+            lines.push(format!("  context{i}"));
+            if i == 5 {
+                lines.push(" +added-in-second-parent".to_string());
+            }
+        }
+        let content = lines.join("\n");
+        let compressor = DiffCompressor::new(DiffCompressorConfig {
+            max_context_lines: 1,
+            ..Default::default()
+        });
+        let result = compressor.compress(&content, "");
+        assert!(result.compressed.contains(" +added-in-second-parent"));
+    }
+
+    #[test]
     fn non_diff_content_passes_through() {
         let content = "just some text\nnot a diff at all";
         let compressor = DiffCompressor::default();
-        let result = compressor.compress(&content, "");
+        let result = compressor.compress(content, "");
         assert_eq!(result.compressed, content);
         assert_eq!(result.files_affected, 0);
         assert_eq!(result.additions, 0);

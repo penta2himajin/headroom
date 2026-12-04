@@ -42,7 +42,7 @@ fn write_codec_and_marker_fixtures() {
     std::fs::write(dir.join("rust_blocks.jsonl"), fixture).unwrap();
 
     // Every marker grammar form the Python regexes must accept.
-    let markers = vec![
+    let markers = [
         ccr::pointer_marker(&ccr::ccr_hash("x")),
         ccr::row_drop_marker(&ccr::ccr_hash12("y"), 100),
         ccr::blob_marker(&ccr::ccr_hash12("z"), "base64", "4.5KB"),

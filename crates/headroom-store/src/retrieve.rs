@@ -4,15 +4,20 @@
 //! This module re-exports it under the name the MCP tools and the proxy
 //! retrieve endpoint use.
 
-pub use crate::ccr::{CompressionEntry, CompressionStore, StoreConfig, StoreError};
+pub use crate::ccr::{CompressionEntry, CompressionStore, CcrStoreStats, StoreConfig, StoreError};
 
 /// Outcome of a retrieval attempt.
 #[derive(Debug)]
 pub enum RetrieveOutcome {
     /// Found: the original content.
-    Found(CompressionEntry),
-    /// Expired or never stored. The caller should tell the model to re-run
-    /// the tool / re-read the file (the Python CCR_MISS_MESSAGE behavior).
+    Found(Box<CompressionEntry>),
+    /// Stored once, but past its TTL (purged on read). The caller should
+    /// tell the model the original aged out — a re-run produces fresh
+    /// output (#258).
+    Expired,
+    /// Never stored (or the hash is unknown). The caller should tell the
+    /// model to re-run the tool / re-read the file (the Python
+    /// CCR_MISS_MESSAGE behavior).
     Miss,
 }
 

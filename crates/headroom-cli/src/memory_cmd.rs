@@ -24,8 +24,8 @@ pub enum MemoryCommand {
     },
     /// Show one memory in full.
     Show {
-        /// Memory id.
-        id: i64,
+        /// Memory id or unique id prefix.
+        id: String,
     },
     /// Show memory counts and search-index state.
     Stats,
@@ -42,15 +42,15 @@ pub enum MemoryCommand {
     },
     /// Replace a memory's content.
     Edit {
-        /// Memory id.
-        id: i64,
+        /// Memory id or unique id prefix.
+        id: String,
         /// New content.
         content: String,
     },
     /// Soft-delete a memory (recoverable until prune/purge).
     Delete {
-        /// Memory id.
-        id: i64,
+        /// Memory id or unique id prefix.
+        id: String,
     },
     /// Hard-delete soft-deleted and superseded rows older than N days.
     Prune {
@@ -104,7 +104,7 @@ fn dispatch(db: &MemoryDb, cmd: MemoryCommand) -> anyhow::Result<()> {
         MemoryCommand::List { limit, scope } => {
             print_rows(&db.list(limit, scope.as_deref(), None)?);
         }
-        MemoryCommand::Show { id } => match db.get(id)? {
+        MemoryCommand::Show { id } => match db.get_by_ref(&id)? {
             Some(rec) => print_record(&rec),
             None => anyhow::bail!("memory {id} not found"),
         },
@@ -130,14 +130,14 @@ fn dispatch(db: &MemoryDb, cmd: MemoryCommand) -> anyhow::Result<()> {
             println!("added memory {id}");
         }
         MemoryCommand::Edit { id, content } => {
-            if db.edit(id, &content)? {
+            if db.edit_by_ref(&id, &content)? {
                 println!("updated memory {id}");
             } else {
                 anyhow::bail!("memory {id} not found");
             }
         }
         MemoryCommand::Delete { id } => {
-            if db.delete(id)? {
+            if db.delete_by_ref(&id)? {
                 println!("deleted memory {id}");
             } else {
                 anyhow::bail!("memory {id} not found");
@@ -295,14 +295,60 @@ mod tests {
             MemoryCommand::Add { content: "before".into(), scope: "project".into(), tags: None },
         )
         .unwrap();
-        run_with_db(path.clone(), MemoryCommand::Edit { id: 1, content: "after".into() }).unwrap();
-        run_with_db(path.clone(), MemoryCommand::Show { id: 1 }).unwrap();
-        run_with_db(path.clone(), MemoryCommand::Delete { id: 1 }).unwrap();
+        run_with_db(path.clone(), MemoryCommand::Edit { id: "1".into(), content: "after".into() }).unwrap();
+        run_with_db(path.clone(), MemoryCommand::Show { id: "1".into() }).unwrap();
+        run_with_db(path.clone(), MemoryCommand::Delete { id: "1".into() }).unwrap();
         let db = MemoryDb::open(&path).unwrap();
         assert!(db.list(10, None, None).unwrap().is_empty());
         // Missing ids are errors.
-        assert!(run_with_db(path.clone(), MemoryCommand::Show { id: 42 }).is_err());
-        assert!(run_with_db(path, MemoryCommand::Edit { id: 42, content: "x".into() }).is_err());
+        assert!(run_with_db(path.clone(), MemoryCommand::Show { id: "42".into() }).is_err());
+        assert!(run_with_db(path, MemoryCommand::Edit { id: "42".into(), content: "x".into() }).is_err());
+    }
+
+    #[test]
+    fn partial_id_prefix_resolves() {
+        let path = temp_db_path("partial_prefix");
+        run_with_db(
+            path.clone(),
+            MemoryCommand::Add { content: "prefix target".into(), scope: "project".into(), tags: None },
+        )
+        .unwrap();
+        // Unique prefix resolves (id 1, prefix "1" would match 1/10/11...; here only 1 exists).
+        run_with_db(path.clone(), MemoryCommand::Show { id: "1".into() }).unwrap();
+        // Edit and delete also accept prefixes.
+        run_with_db(path.clone(), MemoryCommand::Edit { id: "1".into(), content: "edited".into() }).unwrap();
+        run_with_db(path.clone(), MemoryCommand::Delete { id: "1".into() }).unwrap();
+        let db = MemoryDb::open(&path).unwrap();
+        assert!(db.list(10, None, None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn partial_id_prefix_errors_are_clear() {
+        let path = temp_db_path("partial_ambiguous");
+        // Create memories with ids 1..=12.
+        for i in 0..12 {
+            run_with_db(
+                path.clone(),
+                MemoryCommand::Add { content: format!("memory {i}"), scope: "project".into(), tags: None },
+            )
+            .unwrap();
+        }
+        // Soft-delete id 1 so the exact form no longer resolves and the
+        // prefix "1" is genuinely ambiguous (10, 11, 12 all match).
+        run_with_db(path.clone(), MemoryCommand::Delete { id: "1".into() }).unwrap();
+        // Ambiguous prefix: error names the ambiguity.
+        let err = run_with_db(path.clone(), MemoryCommand::Show { id: "1".into() }).unwrap_err();
+        assert!(err.to_string().contains("matches multiple memories"), "{err}");
+        let err = run_with_db(path.clone(), MemoryCommand::Edit { id: "1".into(), content: "x".into() }).unwrap_err();
+        assert!(err.to_string().contains("matches multiple memories"), "{err}");
+        // Unambiguous prefix still works.
+        run_with_db(path.clone(), MemoryCommand::Show { id: "12".into() }).unwrap();
+        run_with_db(path.clone(), MemoryCommand::Edit { id: "12".into(), content: "ok".into() }).unwrap();
+        // Unknown prefix is a not-found error, not ambiguity.
+        let err = run_with_db(path.clone(), MemoryCommand::Show { id: "999".into() }).unwrap_err();
+        assert!(err.to_string().contains("not found"), "{err}");
+        let err = run_with_db(path, MemoryCommand::Delete { id: "999".into() }).unwrap_err();
+        assert!(err.to_string().contains("not found"), "{err}");
     }
 
     #[test]

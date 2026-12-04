@@ -138,8 +138,25 @@ impl ConfigCompressor {
         let mut kept: Vec<&str> = Vec::new();
         let mut elided_comments = 0usize;
         let mut elided_blank = 0usize;
+        let mut yaml_scalar_indent: Option<usize> = None;
         for line in content.lines() {
             let trimmed = line.trim();
+            let in_yaml_scalar = format == ConfigFormat::Yaml
+                && yaml_scalar_indent.is_some_and(|indent| {
+                    trimmed.is_empty() || indent_of(line) > indent
+                });
+            if in_yaml_scalar {
+                kept.push(line);
+                continue;
+            }
+            if format == ConfigFormat::Yaml && !trimmed.is_empty() {
+                if yaml_scalar_indent.is_some() {
+                    yaml_scalar_indent = None;
+                }
+                if let Some(indent) = yaml_block_scalar_indent(line) {
+                    yaml_scalar_indent = Some(indent);
+                }
+            }
             if trimmed.is_empty() {
                 elided_blank += 1;
             } else if format
@@ -193,6 +210,24 @@ impl ConfigCompressor {
             ccr::ccr_hash(content)
         ));
         Some(folded)
+    }
+}
+
+/// Indentation of a YAML key line whose value opens a block scalar.
+fn yaml_block_scalar_indent(line: &str) -> Option<usize> {
+    if !YAML_KEY_RE.is_match(line) {
+        return None;
+    }
+    let (_, value) = line.split_once(':')?;
+    let value = value.trim();
+    let mut chars = value.chars();
+    if !matches!(chars.next(), Some('|' | '>')) {
+        return None;
+    }
+    if chars.all(|c| matches!(c, '+' | '-' | '0'..='9') || c.is_whitespace()) {
+        Some(indent_of(line))
+    } else {
+        None
     }
 }
 
@@ -420,6 +455,25 @@ retries: 3
         assert!(result.compressed.contains("[core]"));
         assert!(result.compressed.contains("[log]"));
         assert!(!result.compressed.contains("; globals"));
+    }
+
+    #[test]
+    fn yaml_block_scalar_contents_are_not_comment_elided() {
+        let doc = "service:\n  notes: |\n    # not a comment inside the scalar\n    keep this text\n\n    # still scalar after blank\n  other: value\n# real comment\n";
+        let result = ConfigCompressor.compress(doc);
+        assert!(result.compressed.contains("# not a comment inside the scalar"));
+        assert!(result.compressed.contains("# still scalar after blank"));
+        assert!(!result.compressed.contains("# real comment\n"));
+        assert_eq!(result.elided_comments, 1);
+    }
+
+    #[test]
+    fn yaml_block_scalar_variants_are_tracked() {
+        for marker in ["|", ">", "|-", ">-", "|+", ">+"] {
+            let doc = format!("key: {marker}\n  # scalar content\nnext: value\n# comment\n");
+            let result = ConfigCompressor.compress(&doc);
+            assert!(result.compressed.contains("# scalar content"), "marker {marker}");
+        }
     }
 
     #[test]

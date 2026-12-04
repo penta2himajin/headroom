@@ -293,8 +293,23 @@ pub fn detect_content_type(text: &str) -> ContentType {
     if text.trim().is_empty() {
         return ContentType::PlainText;
     }
+    let trimmed = text.trim_start();
     if let Some(t) = try_detect_json(text) {
         return t;
+    }
+    // A JSON-shaped but truncated/invalid blob is not a log: fail closed to
+    // plain text rather than letting timestamp-like array fragments route to
+    // LogCompressor.
+    let json_shaped = trimmed.starts_with('{') || {
+        trimmed.starts_with('[')
+            && trimmed[1..]
+                .trim_start()
+                .chars()
+                .next()
+                .is_some_and(|c| matches!(c, '{' | '"' | ']' | '-' | '0'..='9'))
+    };
+    if json_shaped && serde_json::from_str::<Value>(trimmed).is_err() {
+        return ContentType::PlainText;
     }
     if let Some(t) = try_detect_search(text) {
         return t;
@@ -559,7 +574,7 @@ fn try_detect_delimited(lines: &[&str]) -> Option<ContentType> {
             continue;
         }
         let confidence = (0.5 + consistency * 0.3 + ncols.min(5) as f64 * 0.03).min(0.95);
-        if best.map_or(true, |b| confidence > b) {
+        if best.is_none_or(|b| confidence > b) {
             best = Some(confidence);
         }
     }
@@ -631,7 +646,7 @@ fn fixed_width_gutters(lines: &[&str]) -> usize {
 fn code_like_line(line: &str) -> bool {
     line.chars()
         .last()
-        .map_or(false, |c| FIXED_WIDTH_CODE_END_CHARS.contains(&c))
+        .is_some_and(|c| FIXED_WIDTH_CODE_END_CHARS.contains(&c))
         || FIXED_WIDTH_CODE_START_STRINGS
             .iter()
             .any(|s| line.trim_start().starts_with(s))
@@ -810,7 +825,7 @@ fn try_detect_structured_config(text: &str) -> Option<ContentType> {
 
 /// Python's re.match equivalent: the pattern must match at position 0.
 fn anchored(pattern: &Regex, line: &str) -> bool {
-    pattern.find(line).map_or(false, |m| m.start() == 0)
+    pattern.find(line).is_some_and(|m| m.start() == 0)
 }
 
 /// Source code: per-language patterns, at least 3 matching lines for the
@@ -843,6 +858,66 @@ fn try_detect_code(text: &str) -> Option<ContentType> {
         return None;
     }
     Some(ContentType::SourceCode)
+}
+
+/// True when a shell command is a protected file-read shape.
+///
+/// Recognizes Git object/file reads (`git show`, `git cat-file`, and file-scoped
+/// `git diff`) plus quiet `sed -n` reads. Shell operators inside single or
+/// double quotes are ignored when deciding command boundaries.
+pub fn is_protected_tool_command(cmd: &str) -> bool {
+    command_segments(cmd).iter().any(|segment| {
+        let words: Vec<&str> = segment.split_whitespace().collect();
+        match words.as_slice() {
+            ["git", "show", ..] | ["git", "cat-file", ..] => true,
+            ["git", "diff", rest @ ..] => rest.contains(&"--") || rest.iter().any(|arg| !arg.starts_with('-')),
+            ["sed", rest @ ..] => {
+                let quiet = rest.iter().any(|arg| {
+                    *arg == "-n" || (arg.starts_with('-') && !arg.starts_with("--") && arg.contains('n'))
+                });
+                let in_place = rest.iter().any(|arg| *arg == "-i" || arg.starts_with("-i"));
+                quiet && !in_place && rest.iter().any(|arg| arg.contains('p'))
+            }
+            _ => false,
+        }
+    })
+}
+
+fn command_segments(cmd: &str) -> Vec<String> {
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    let mut chars = cmd.chars().peekable();
+    let mut single = false;
+    let mut double = false;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\'' if !double => {
+                single = !single;
+                current.push(ch);
+            }
+            '"' if !single => {
+                double = !double;
+                current.push(ch);
+            }
+            ';' | '|' if !single && !double => {
+                if ch == '|' && chars.peek() == Some(&'|') {
+                    chars.next();
+                }
+                segments.push(std::mem::take(&mut current));
+            }
+            '&' if !single && !double => {
+                if chars.peek() == Some(&'&') {
+                    chars.next();
+                }
+                segments.push(std::mem::take(&mut current));
+            }
+            _ => current.push(ch),
+        }
+    }
+    if !current.trim().is_empty() {
+        segments.push(current);
+    }
+    segments
 }
 
 #[cfg(test)]
@@ -1080,4 +1155,27 @@ Pack my box with five dozen liquor jugs. How vexingly quick daft zebras jump!";
         assert_eq!(ContentType::SourceCode.as_str(), "source_code");
         assert_eq!(ContentType::PlainText.as_str(), "text");
     }
+
+    #[test]
+    fn invalid_json_does_not_fall_through_to_log() {
+        let truncated = "[{\"time\":\"2026-12-03 10:20:30\",\"message\":\"error\"},";
+        assert_eq!(detect_content_type(truncated), ContentType::PlainText);
+    }
+
+    #[test]
+    fn protected_tool_commands_recognize_git_and_sed_reads() {
+        assert!(is_protected_tool_command("git show HEAD:src/main.rs"));
+        assert!(is_protected_tool_command("git cat-file -p HEAD:src/main.rs"));
+        assert!(is_protected_tool_command("git diff -- src/main.rs"));
+        assert!(is_protected_tool_command("sed -n '1,120p' src/main.rs"));
+        assert!(is_protected_tool_command("echo ok && sed -n '1,5p' src/main.rs"));
+    }
+
+    #[test]
+    fn protected_tool_commands_ignore_operators_inside_quotes() {
+        assert!(!is_protected_tool_command("echo 'sed -n 1,5p file'"));
+        assert!(!is_protected_tool_command("echo \"git show HEAD:x\""));
+        assert!(!is_protected_tool_command("sed -i 's/a/b/' file"));
+    }
+
 }

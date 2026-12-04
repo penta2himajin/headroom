@@ -377,7 +377,7 @@ fn assign(record: &mut Map<String, Value>, path: &[String], val: Value) {
     };
     let mut current = record;
     for key in prefix {
-        let is_object = current.get(key).map_or(false, |v| v.is_object());
+        let is_object = current.get(key).is_some_and(|v| v.is_object());
         if !is_object {
             current.insert(key.clone(), Value::Object(Map::new()));
         }
@@ -1084,6 +1084,16 @@ mod tests {
         );
         // an out-of-range legend index is unparseable
         assert!(expand_compacted("[1]{k:string} __dict:1\n@k=[\"a\"]\n5\n").is_none());
+    }
+
+    #[test]
+    fn container_shaped_strings_stay_quoted() {
+        let rows = vec![
+            serde_json::json!({"payload": "{\"a\":1}", "list": "[1,2]"}),
+            serde_json::json!({"payload": "{\"b\":2}", "list": "[3]"}),
+        ];
+        let encoded = encode_compacted(&rows).unwrap();
+        assert_eq!(expand_compacted(&encoded).unwrap(), rows);
     }
 
     #[test]

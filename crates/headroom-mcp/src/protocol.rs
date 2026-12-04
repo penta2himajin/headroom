@@ -58,6 +58,7 @@ impl RpcResponse {
 
 /// Standard JSON-RPC error codes.
 pub const PARSE_ERROR: i64 = -32700;
+pub const INVALID_REQUEST: i64 = -32600;
 pub const METHOD_NOT_FOUND: i64 = -32601;
 pub const INVALID_PARAMS: i64 = -32602;
 pub const INTERNAL_ERROR: i64 = -32603;
@@ -71,7 +72,7 @@ pub struct ToolDef {
     pub input_schema: Value,
 }
 
-/// The three tools the Python headroom MCP server exposes.
+/// The tools the headroom MCP server exposes by default.
 pub fn tools() -> Vec<ToolDef> {
     vec![
         ToolDef {
@@ -112,6 +113,19 @@ pub fn tools() -> Vec<ToolDef> {
     ]
 }
 
+/// Tool list with `headroom_stats` gating (#4954): when stats are disabled
+/// via `HEADROOM_MCP_STATS=off`, the tool is omitted from `tools/list`.
+pub fn tools_for(stats_enabled: bool) -> Vec<ToolDef> {
+    let all = tools();
+    if stats_enabled {
+        all
+    } else {
+        all.into_iter()
+            .filter(|t| t.name != "headroom_stats")
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -136,5 +150,16 @@ mod tests {
             assert!(t.input_schema.get("type").is_some());
         }
         assert_eq!(tools.len(), 4);
+    }
+
+    #[test]
+    fn tools_for_omits_stats_when_disabled() {
+        let enabled = tools_for(true);
+        assert_eq!(enabled.len(), 4);
+        assert!(enabled.iter().any(|t| t.name == "headroom_stats"));
+
+        let disabled = tools_for(false);
+        assert_eq!(disabled.len(), 3);
+        assert!(disabled.iter().all(|t| t.name != "headroom_stats"));
     }
 }

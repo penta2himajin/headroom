@@ -42,6 +42,10 @@ CREATE INDEX IF NOT EXISTS idx_memories_list ON memories (deleted, created_at DE
 /// failure is not fatal: the store falls back to LIKE search.
 const FTS_SCHEMA: &str = "CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(body)";
 
+/// Maximum query length (chars) and term count passed to FTS5 MATCH (#4389).
+const MAX_QUERY_CHARS: usize = 512;
+const MAX_QUERY_TERMS: usize = 32;
+
 const COLS: &str = "id, content, scope, project, tags, created_at, updated_at, superseded_by";
 
 /// A new memory to store.
@@ -167,6 +171,83 @@ impl MemoryDb {
         Ok(rec)
     }
 
+    /// Resolve an exact id or a unique id prefix to the full id (#4389,
+    /// #4922). The lookup runs in SQLite (`LIKE ? || '%' LIMIT 2`), so it
+    /// works regardless of table size.
+    ///
+    /// - exact id that exists => `Ok(Some(id))` (wins even when the id is
+    ///   also a prefix of others)
+    /// - unique prefix => `Ok(Some(id))`
+    /// - ambiguous prefix (>1 live match) => `Err(StoreError::Ambiguous)`
+    /// - no match => `Ok(None)`
+    pub fn resolve_id(&self, id_or_prefix: &str) -> Result<Option<String>> {
+        Ok(self.resolve_id_i64(id_or_prefix)?.map(|id| id.to_string()))
+    }
+
+    fn resolve_id_i64(&self, id_or_prefix: &str) -> Result<Option<i64>> {
+        let input = id_or_prefix.trim();
+        if input.is_empty() {
+            return Ok(None);
+        }
+        let conn = self.conn.lock().unwrap();
+        // Exact id first: unambiguous even when it prefixes other ids.
+        if let Ok(id) = input.parse::<i64>() {
+            let exists = conn
+                .query_row(
+                    "SELECT id FROM memories WHERE id = ?1 AND deleted = 0",
+                    rusqlite::params![id],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()?;
+            if exists.is_some() {
+                return Ok(Some(id));
+            }
+        }
+        let pattern = format!("{}%", escape_like(input));
+        let mut stmt = conn.prepare(
+            "SELECT id FROM memories
+             WHERE deleted = 0 AND id LIKE ?1 ESCAPE '\\'
+             ORDER BY id LIMIT 2",
+        )?;
+        let ids: Vec<i64> = stmt
+            .query_map(rusqlite::params![pattern], |r| r.get::<_, i64>(0))?
+            .collect::<std::result::Result<_, _>>()?;
+        match ids.as_slice() {
+            [] => Ok(None),
+            [id] => Ok(Some(*id)),
+            _ => Err(StoreError::Ambiguous(format!(
+                "'{input}' matches multiple memories (e.g. {} and {})",
+                ids[0], ids[1]
+            ))),
+        }
+    }
+
+    /// Fetch one live memory by exact id or unique id prefix.
+    pub fn get_by_ref(&self, id_or_prefix: &str) -> Result<Option<MemoryRecord>> {
+        match self.resolve_id_i64(id_or_prefix)? {
+            Some(id) => self.get(id),
+            None => Ok(None),
+        }
+    }
+
+    /// Replace a memory's content by exact id or unique id prefix.
+    /// Returns false when the id is missing, soft-deleted or unresolvable.
+    pub fn edit_by_ref(&self, id_or_prefix: &str, content: &str) -> Result<bool> {
+        match self.resolve_id_i64(id_or_prefix)? {
+            Some(id) => self.edit(id, content),
+            None => Ok(false),
+        }
+    }
+
+    /// Soft delete by exact id or unique id prefix.
+    /// Returns false when the id is missing, already deleted or unresolvable.
+    pub fn delete_by_ref(&self, id_or_prefix: &str) -> Result<bool> {
+        match self.resolve_id_i64(id_or_prefix)? {
+            Some(id) => self.delete(id),
+            None => Ok(false),
+        }
+    }
+
     /// Replace a memory's content (bumps updated_at, refreshes the index).
     /// Returns false when the id is missing or soft-deleted.
     pub fn edit(&self, id: i64, content: &str) -> Result<bool> {
@@ -225,20 +306,28 @@ impl MemoryDb {
     }
 
     /// Search live memories: FTS5 MATCH when the index is available, else
-    /// LIKE '%q%'. FTS5 query-syntax errors degrade to LIKE (fail-open).
+    /// LIKE '%q%'. The query is bounded (max 512 chars / 32 terms) and
+    /// sanitized before reaching FTS5 so user punctuation cannot cause a
+    /// MATCH syntax error. A residual FTS5 syntax error still degrades to
+    /// LIKE (fail-open); any other DB error is surfaced to the caller
+    /// instead of being silently conflated with a syntax fallback.
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<MemoryRecord>> {
         if query.trim().is_empty() {
             return Ok(Vec::new());
         }
         if self.fts_enabled {
-            if let Ok(rows) = self.search_fts(query, limit) {
-                return Ok(rows);
+            if let Some(match_expr) = sanitize_fts_query(query) {
+                match self.search_fts(&match_expr, limit) {
+                    Ok(rows) => return Ok(rows),
+                    Err(e) if is_fts_syntax_error(&e) => { /* fall back to LIKE */ }
+                    Err(e) => return Err(e),
+                }
             }
         }
         self.search_like(query, limit)
     }
 
-    fn search_fts(&self, query: &str, limit: usize) -> Result<Vec<MemoryRecord>> {
+    fn search_fts(&self, match_expr: &str, limit: usize) -> Result<Vec<MemoryRecord>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT m.id, m.content, m.scope, m.project, m.tags, m.created_at, m.updated_at, m.superseded_by
@@ -248,13 +337,14 @@ impl MemoryDb {
              ORDER BY bm25(memory_fts)
              LIMIT ?2",
         )?;
-        let rows = stmt.query_map(rusqlite::params![query, limit as i64], row_to_record)?;
+        let rows = stmt.query_map(rusqlite::params![match_expr, limit as i64], row_to_record)?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
     fn search_like(&self, query: &str, limit: usize) -> Result<Vec<MemoryRecord>> {
         let conn = self.conn.lock().unwrap();
-        let pattern = format!("%{}%", escape_like(query));
+        let bounded: String = query.trim().chars().take(MAX_QUERY_CHARS).collect();
+        let pattern = format!("%{}%", escape_like(&bounded));
         let mut stmt = conn.prepare(&format!(
             "SELECT {} FROM memories
              WHERE deleted = 0 AND content LIKE ?1 ESCAPE '\\'
@@ -453,6 +543,42 @@ fn escape_like(s: &str) -> String {
         out.push(c);
     }
     out
+}
+
+/// Bound and sanitize a user query into a safe FTS5 MATCH expression
+/// (#4389): at most [MAX_QUERY_CHARS] chars and [MAX_QUERY_TERMS] terms,
+/// each term wrapped in double quotes so FTS5 operators and punctuation in
+/// user input are treated as literal text instead of MATCH syntax. Quote
+/// characters are stripped (the tokenizer ignores punctuation; keeping
+/// them would break the wrapping). Returns None for queries with nothing
+/// searchable left after sanitizing.
+fn sanitize_fts_query(query: &str) -> Option<String> {
+    let bounded: String = query.trim().chars().take(MAX_QUERY_CHARS).collect();
+    let mut terms = Vec::new();
+    for term in bounded.split_whitespace().take(MAX_QUERY_TERMS) {
+        let cleaned: String = term.chars().filter(|c| *c != '"').collect();
+        // Drop punctuation-only terms: they hold no tokens to match.
+        if !cleaned.chars().any(|c| c.is_alphanumeric()) {
+            continue;
+        }
+        terms.push(format!("\"{cleaned}\""));
+    }
+    if terms.is_empty() {
+        None
+    } else {
+        Some(terms.join(" "))
+    }
+}
+
+/// Whether an FTS5 MATCH failure is a query-syntax problem (safe to degrade
+/// to LIKE) as opposed to an unexpected database error the caller must see.
+fn is_fts_syntax_error(e: &StoreError) -> bool {
+    match e {
+        StoreError::Sqlite(rusqlite::Error::SqliteFailure(_, Some(msg))) => {
+            msg.contains("fts5") || msg.contains("syntax error")
+        }
+        _ => false,
+    }
 }
 
 fn now_unix() -> f64 {
@@ -698,5 +824,139 @@ mod tests {
         } else {
             assert_eq!(n, 0); // FTS unavailable: no-op
         }
+    }
+
+    /// Insert a row with a chosen id (tests need controlled id shapes).
+    fn insert_id(db: &MemoryDb, id: i64, content: &str) {
+        let conn = db.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO memories (id, content, scope, tags, created_at, updated_at)
+             VALUES (?1, ?2, 'project', '[]', ?3, ?3)",
+            rusqlite::params![id, content, now_unix()],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn resolve_id_exact_and_unique_prefix() {
+        let (_dir, db) = temp_db("resolve_id");
+        insert_id(&db, 7, "lucky");
+        insert_id(&db, 42, "answer");
+
+        // Exact ids resolve directly.
+        assert_eq!(db.resolve_id("7").unwrap(), Some("7".into()));
+        assert_eq!(db.resolve_id("42").unwrap(), Some("42".into()));
+        // Unique prefix resolves to the full id.
+        assert_eq!(db.resolve_id("4").unwrap(), Some("42".into()));
+        // No match, non-numeric, blank.
+        assert!(db.resolve_id("zz").unwrap().is_none());
+        assert!(db.resolve_id("999").unwrap().is_none());
+        assert!(db.resolve_id("").unwrap().is_none());
+        assert!(db.resolve_id("   ").unwrap().is_none());
+    }
+
+    #[test]
+    fn resolve_id_exact_wins_over_prefix_and_ambiguity() {
+        let (_dir, db) = temp_db("resolve_id2");
+        insert_id(&db, 4, "four");
+        insert_id(&db, 42, "forty two");
+        insert_id(&db, 44, "forty four");
+        // Exact id 4 exists: unambiguous, even though "4" prefixes 42 and 44.
+        assert_eq!(db.resolve_id("4").unwrap(), Some("4".into()));
+        // With no exact id, "8" would be a prefix of 42 and 44... but only
+        // after removing the exact match: use an input that is not an id.
+        // "4x" is not numeric and matches nothing.
+        assert!(db.resolve_id("4x").unwrap().is_none());
+    }
+
+    #[test]
+    fn resolve_id_ambiguous_prefix_errors() {
+        let (_dir, db) = temp_db("resolve_ambig");
+        insert_id(&db, 42, "a");
+        insert_id(&db, 44, "b");
+        // "4" is not an id and prefixes two rows -> ambiguous.
+        let err = db.resolve_id("4").unwrap_err();
+        assert!(matches!(err, StoreError::Ambiguous(_)), "got: {err:?}");
+        assert!(err.to_string().contains("ambiguous"));
+    }
+
+    #[test]
+    fn by_ref_variants_use_resolution() {
+        let (_dir, db) = temp_db("by_ref");
+        insert_id(&db, 42, "v1");
+        assert!(db.get_by_ref("4").unwrap().is_some()); // prefix resolves
+        assert_eq!(db.get_by_ref("4").unwrap().unwrap().content, "v1");
+        assert!(db.get_by_ref("42").unwrap().is_some()); // exact
+        assert!(db.get_by_ref("999").unwrap().is_none());
+        assert!(db.edit_by_ref("4", "v2").unwrap());
+        assert_eq!(db.get(42).unwrap().unwrap().content, "v2");
+        assert!(!db.edit_by_ref("999", "nope").unwrap());
+        assert!(db.delete_by_ref("4").unwrap());
+        assert!(db.get(42).unwrap().is_none()); // soft-deleted
+        assert!(!db.delete_by_ref("4").unwrap()); // unresolvable now
+    }
+
+    #[test]
+    fn resolve_id_ignores_deleted_rows() {
+        let (_dir, db) = temp_db("resolve_deleted");
+        let id = db.add(&nm("temp")).unwrap();
+        db.delete(id).unwrap();
+        // The deleted row's id no longer resolves.
+        assert!(db.resolve_id(&id.to_string()).unwrap().is_none());
+    }
+
+    #[test]
+    fn fts_sanitizer_bounds_and_quotes() {
+        assert_eq!(sanitize_fts_query(""), None);
+        assert_eq!(sanitize_fts_query("   "), None);
+        assert_eq!(sanitize_fts_query("!!! ???"), None); // punctuation-only
+        let q = sanitize_fts_query("needle (raw\" OR) 50%_off").unwrap();
+        // Every whitespace-separated element is a quoted literal; FTS5
+        // operators are neutralized, quotes are stripped.
+        assert!(q.starts_with("\"needle\""));
+        assert!(q.split_whitespace().all(|t| t.starts_with('"') && t.ends_with('"')));
+        assert!(q.contains("\"50%_off\""));
+        assert!(!q.contains("\"OR\"")); // the OR) term stays one quoted lump
+        // Term bound: 100 terms -> 32.
+        let many = sanitize_fts_query(&"t ".repeat(100)).unwrap();
+        assert_eq!(many.split_whitespace().count(), MAX_QUERY_TERMS);
+        // Char bound: a single long term is truncated (plus 2 quote chars).
+        let long = sanitize_fts_query(&"a".repeat(1000)).unwrap();
+        assert_eq!(long.chars().count(), MAX_QUERY_CHARS + 2);
+    }
+
+    #[test]
+    fn fts_hostile_punctuation_searches_cleanly() {
+        let (_dir, db) = temp_db("fts_hostile");
+        db.add(&nm("foo literal AND OR NOT words")).unwrap();
+        db.add(&nm("plain row")).unwrap();
+        // Unsantized, "foo AND OR NOT" is an FTS5 syntax error (OR after
+        // AND). Sanitized, the operators are literal words and the row
+        // containing them matches.
+        let hits = db.search("foo AND OR NOT", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].content.contains("literal"));
+        // Quotes and operator soup must not error or hang.
+        let _ = db.search("foo ( ) \" ^ - * :", 10).unwrap();
+        // Quoted phrases still work through the sanitizer.
+        let hits = db.search("\"foo literal\"", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+    }
+
+    #[test]
+    fn fts_unexpected_db_error_is_surfaced() {
+        let (_dir, db) = temp_db("fts_error");
+        if !db.fts_enabled() {
+            return; // LIKE path has no FTS table to break
+        }
+        db.add(&nm("content")).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute("DROP TABLE memory_fts", []).unwrap();
+        }
+        // A broken/missing index is NOT a syntax problem: the caller must
+        // see the error rather than a silent empty LIKE result.
+        let err = db.search("content", 10);
+        assert!(err.is_err(), "unexpected DB error must surface, got {err:?}");
     }
 }

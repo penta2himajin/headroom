@@ -77,6 +77,38 @@ impl ReadDecision {
         }
         ReadState::Fresh
     }
+
+}
+
+impl ReadDecision {
+    /// Classifies a read when the subsequent Edit/Write result is known.
+    /// A failed write did not change the file, so the read remains fresh even
+    /// if its timing metadata would otherwise look stale or superseded.
+    pub fn classify_with_write_status(
+        content_chars: usize,
+        file_mtime_ms: i64,
+        read_time_ms: i64,
+        file_mtime_now_ms: i64,
+        config: &ReadLifecycleConfig,
+        subsequent_write_failed: bool,
+    ) -> ReadState {
+        if subsequent_write_failed {
+            return ReadState::Fresh;
+        }
+        Self::classify(
+            content_chars,
+            file_mtime_ms,
+            read_time_ms,
+            file_mtime_now_ms,
+            config,
+        )
+    }
+}
+
+/// True when a tool-result envelope reports failure (`is_error` or common
+/// error text). Used by callers before invalidating a Read on an Edit/Write.
+pub fn tool_result_indicates_failure(is_error: bool, output: &str) -> bool {
+    is_error || output.to_lowercase().contains("error")
 }
 
 /// Marker for a stale read; wording is load-bearing.
@@ -190,4 +222,23 @@ mod tests {
             "[Read content superseded: src/a.rs was re-read later — re-read the file if needed. Retrieve original: hash=abc123]"
         );
     }
+
+    #[test]
+    fn failed_edit_or_write_keeps_read_fresh() {
+        assert_eq!(
+            ReadDecision::classify_with_write_status(
+                1000,
+                100,
+                200,
+                300,
+                &ReadLifecycleConfig::default(),
+                true,
+            ),
+            ReadState::Fresh
+        );
+        assert!(tool_result_indicates_failure(true, ""));
+        assert!(tool_result_indicates_failure(false, "error: permission denied"));
+        assert!(!tool_result_indicates_failure(false, "write succeeded"));
+    }
+
 }

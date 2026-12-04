@@ -5,7 +5,12 @@ context-optimization layer for LLM applications. The Python original (v0.41.0)
 is ~240k lines; this port re-implements the full product surface in Rust: the
 compression transforms, the local optimization proxy, the CCR
 (Compress-Cache-Retrieve) store, the savings ledger, the memory subsystem, the
-MCP server, and the complete CLI.
+MCP server, and the complete CLI. The port tracks the v0.41.0 feature
+baseline and additionally ports selected upstream v0.42–v0.45+ features and
+fixes (Streamable HTTP MCP transport with Host/Origin validation and bearer
+auth, the model router, project-prefixed proxy routes, selective
+tool-result protection, CCR TTL configuration, and hardening for the
+systemd installer and shell wrappers).
 
 ## Scope
 
@@ -24,7 +29,9 @@ MCP server, and the complete CLI.
 
 **headroom-store** — durable state:
 - CCR store: SQLite (`~/.headroom/ccr_store.db`), schema-compatible with
-  the Python implementation (same table, same JSON entry blob)
+  the Python implementation (same table, same JSON entry blob); entry TTL
+  defaults to 30 minutes and is configurable via
+  `HEADROOM_CCR_TTL_SECONDS`
 - savings ledger: JSONL (`~/.headroom/savings_events.jsonl`), schema v2
   events compatible with the Python ledger (the Rust CLI reads the ledger
   your Python proxy already wrote)
@@ -39,10 +46,28 @@ MCP server, and the complete CLI.
   monthly), Prometheus `/metrics`, cache-mode session prefix freezing
 - `GET /livez`, `GET /readyz`, `GET /stats`, `POST /v1/retrieve`,
   `GET /v1/retrieve/{hash}`, catch-all passthrough
+- `POST /v1/compress` (compress an arbitrary request body),
+  `GET /v1/retrieve/stats` (store retrieval counters),
+  `GET /favicon.ico` (quiet 200 for browser clients)
+- optional listener auth via `HEADROOM_PROXY_TOKEN` (clients send
+  `Authorization: Bearer <token>`)
+- optional model routing: set `HEADROOM_MODEL_ROUTER_ENABLED` and
+  `HEADROOM_MODEL_ROUTES` (a JSON array of ordered rules such as
+  `[{"match_model_prefix":"claude-3-5-haiku","target_model":"claude-sonnet-4"}]`,
+  with optional `min_input_tokens` / `max_input_tokens` /
+  `require_no_tools` guards) to rewrite request models;
+  `HEADROOM_MODEL_ROUTER_LOG_ONLY` dry-runs without rewriting
 
-**headroom-mcp** — stdio MCP server exposing `headroom_compress`,
+**headroom-mcp** — MCP server exposing `headroom_compress`,
 `headroom_retrieve`, `headroom_stats`, `headroom_read` (same tool names +
-schemas as the Python server).
+schemas as the Python server). Runs over stdio (`headroom mcp serve`) or as
+a native Streamable HTTP transport on a separate port (`headroom proxy
+--mcp-port <port>`). The HTTP transport validates Host/Origin headers
+(DNS-rebinding defense; extra hosts via `HEADROOM_MCP_ALLOWED_HOSTS`),
+supports optional bearer auth (`HEADROOM_MCP_TOKEN`), and `headroom_read`
+is workspace-confined (`HEADROOM_WORKSPACE_ROOT`; traversal and symlinks
+outside the workspace are rejected, gated by `HEADROOM_MCP_READ=on`).
+Set `HEADROOM_MCP_STATS=off` to omit the `headroom_stats` tool.
 
 **headroom-cli** — the `headroom` binary, all 28 commands:
 proxy, doctor, savings, retrieve, mcp, memory (list/show/stats/add/edit/
@@ -50,6 +75,17 @@ delete/prune/purge/export/import/reindex/search), perf, inspect, audit-reads,
 wrap, unwrap, install (apply/remove/status), init, diff, loc, sg, update,
 rollout, telemetry, copilot-auth, capture, evals, learn, agent-savings,
 output-savings, dashboard, deploy, recover, tools.
+
+Notable CLI/env options: `--route PORT=OPENAI_URL[|ANTHROPIC_URL]`
+(repeatable; bind one listener per upstream pair, ignoring `--port`),
+`--mcp-port` (native Streamable HTTP MCP transport), `--protect-tool-results`
+/ `HEADROOM_PROTECT_TOOL_RESULTS` (bare/truthy value protects all tool
+results; a comma-separated tool list like `Bash,gh` protects only those
+tools; `false`/`0` disables), `headroom install apply --env KEY=VALUE`
+(repeatable extra `Environment=` lines in the systemd unit, escaped and
+validated), `headroom wrap --1m` (Claude 1M-context beta), and
+`HEADROOM_PROXY_TOKEN` / `HEADROOM_MODEL_ROUTER_ENABLED` /
+`HEADROOM_MODEL_ROUTES` / `HEADROOM_CCR_TTL_SECONDS` as above.
 
 **Documented deviations** (deterministic Rust replacements for ML/network
 features): Kompress (ModernBERT ONNX) -> TextCrusher; trafilatura HTML
@@ -101,9 +137,13 @@ Client wiring (same as Python headroom):
 
 ## Tests
 
-    cargo test --workspace          # 272 unit tests
+    cargo test --workspace          # full unit + integration suite
     python3 scripts/golden.py       # cross-implementation checks (after
                                     # cargo test -p headroom-core --test golden)
+
+`cargo test --workspace` runs every crate's suite (core, store, proxy,
+mcp, cli); the exact test count grows with the port, so run the command
+for the current number rather than relying on a fixed figure.
 
 ## Layout
 

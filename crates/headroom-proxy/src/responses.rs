@@ -34,8 +34,7 @@ pub fn compress_responses_body(
     let protect_from = items.len().saturating_sub(config.protect_recent);
 
     let mut changed = false;
-    for idx in 0..protect_from {
-        let item = &mut items[idx];
+    for item in items.iter_mut().take(protect_from) {
         if item.get("type").and_then(Value::as_str) != Some("function_call_output") {
             continue;
         }
@@ -63,6 +62,37 @@ pub fn compress_responses_body(
     Ok(CompressOutcome::Compressed { body: rewritten, summary })
 }
 
+/// Drop historical `web_search_call` items when this request declares no
+/// web_search tool (#4202). Returns Some only when input changed.
+pub fn strip_orphaned_web_search_calls(body: &Value) -> Option<Value> {
+    let has_web_search_tool = body
+        .get("tools")
+        .and_then(Value::as_array)
+        .map(|tools| {
+            tools.iter().any(|tool| {
+                tool.get("type").and_then(Value::as_str).map(|t| t.starts_with("web_search")).unwrap_or(false)
+                    || tool.get("name").and_then(Value::as_str).map(|t| t.starts_with("web_search")).unwrap_or(false)
+            })
+        })
+        .unwrap_or(false);
+    if has_web_search_tool {
+        return None;
+    }
+    let Some(Value::Array(items)) = body.get("input") else { return None };
+    let before = items.len();
+    let kept: Vec<Value> = items
+        .iter()
+        .filter(|item| item.get("type").and_then(Value::as_str) != Some("web_search_call"))
+        .cloned()
+        .collect();
+    if kept.len() == before {
+        return None;
+    }
+    let mut rewritten = body.clone();
+    rewritten["input"] = Value::Array(kept);
+    Some(rewritten)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -81,7 +111,7 @@ mod tests {
         for i in 0..2 {
             input.push(json!({"type": "function_call_output", "call_id": i, "output": big_log()}));
         }
-        for i in 0..4 {
+        for _i in 0..4 {
             input.push(json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "filler {i}"}]}));
         }
         let body = json!({"model": "gpt-5", "input": input});
@@ -137,5 +167,23 @@ mod tests {
             compress_responses_body(&body, &RequestCompressConfig::default(), None).unwrap(),
             CompressOutcome::Unchanged { .. }
         ));
+    }
+
+    #[test]
+    fn orphaned_web_search_calls_are_dropped() {
+        let body = json!({"model":"gpt-5","input":[
+            {"type":"message","role":"user","content":"q"},
+            {"type":"web_search_call","id":"ws_1"}
+        ]});
+        let out = strip_orphaned_web_search_calls(&body).unwrap();
+        assert_eq!(out["input"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn declared_web_search_tool_keeps_history() {
+        let body = json!({"model":"gpt-5","tools":[{"type":"web_search"}],"input":[
+            {"type":"web_search_call","id":"ws_1"}
+        ]});
+        assert!(strip_orphaned_web_search_calls(&body).is_none());
     }
 }

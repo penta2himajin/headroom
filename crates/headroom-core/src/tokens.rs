@@ -40,6 +40,16 @@ pub const TOOL_CALL_OVERHEAD: usize = 10;
 pub const IMAGE_BLOCK_TOKENS: usize = 1600;
 /// Fixed price of an audio content block.
 pub const AUDIO_BLOCK_TOKENS: usize = 200;
+/// Fixed structural price of a document content block. PDF/document bytes are
+/// never priced as base64 text.
+pub const DOCUMENT_BLOCK_TOKENS: usize = 1500;
+
+/// Inputs larger than this use bounded sampling instead of a whole-string scan.
+const LARGE_BLOB_BYTES: usize = 50 * 1024;
+/// Number of evenly spaced windows in an oversized-blob sample.
+const SAMPLE_WINDOWS: usize = 16;
+/// Approximate bytes in each oversized-blob sample window.
+const SAMPLE_WINDOW_BYTES: usize = 1024;
 
 static CODE_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -92,6 +102,22 @@ impl EstimatingTokenCounter {
         if text.is_empty() {
             return 0;
         }
+        if text.len() <= LARGE_BLOB_BYTES {
+            return self.count_text_exact(text);
+        }
+
+        // Multi-megabyte tool blobs must not be scanned by regexes or JSON
+        // parsing on the request path. Count a bounded, evenly spread sample
+        // and scale it back to the byte length. The small upward bias keeps
+        // sampling error on the safe (over-estimating) side.
+        let sample = sample_for_estimate(text);
+        let sample_count = self.count_text_exact(&sample) as f64;
+        let scale = text.len() as f64 / sample.len().max(1) as f64;
+        (sample_count * scale * 1.05).ceil().max(1.0) as usize
+    }
+
+    /// Exact counting path for bounded inputs.
+    fn count_text_exact(&self, text: &str) -> usize {
         let cjk_chars = text.chars().filter(|c| is_cjk_char(*c)).count();
         let other_chars = text.chars().count() - cjk_chars;
         let ratio = match self.fixed_ratio {
@@ -198,6 +224,7 @@ impl EstimatingTokenCounter {
                             None => {}
                         },
                         "image_url" | "image" | "input_image" => total += IMAGE_BLOCK_TOKENS,
+                        "document" => total += DOCUMENT_BLOCK_TOKENS,
                         "input_audio" | "audio" => total += AUDIO_BLOCK_TOKENS,
                         _ => total += self.count_serialized(part),
                     }
@@ -225,14 +252,57 @@ impl Default for EstimatingTokenCounter {
 
 /// Auto-detect the chars-per-token ratio: JSON first, then code, else prose.
 fn detect_ratio(text: &str) -> f64 {
-    if JSON_START_RE.is_match(text) && serde_json::from_str::<Value>(text).is_ok() {
-        return CHARS_PER_TOKEN_JSON;
+    if JSON_START_RE.is_match(text) {
+        if text.len() <= LARGE_BLOB_BYTES {
+            if serde_json::from_str::<Value>(text).is_ok() {
+                return CHARS_PER_TOKEN_JSON;
+            }
+        } else {
+            // Never parse a multi-megabyte blob just to classify it. A valid
+            // JSON-starting oversized blob is structurally JSON-ish; malformed
+            // input still receives the same bounded density price.
+            return CHARS_PER_TOKEN_JSON;
+        }
     }
-    let code_matches = CODE_PATTERN.find_iter(text).count();
-    if code_matches as f64 > text.chars().count() as f64 / 500.0 {
+    let inspected = bounded_prefix(text, 8 * 1024);
+    let code_matches = CODE_PATTERN.find_iter(inspected).count();
+    if code_matches as f64 > inspected.chars().count() as f64 / 500.0 {
         return CHARS_PER_TOKEN_CODE;
     }
     CHARS_PER_TOKEN
+}
+
+/// UTF-8-safe bounded prefix used by heuristic detectors.
+fn bounded_prefix(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// Evenly spaced UTF-8-safe sample windows covering at most about 16 KiB.
+fn sample_for_estimate(text: &str) -> String {
+    if text.len() <= SAMPLE_WINDOWS * SAMPLE_WINDOW_BYTES {
+        return text.to_string();
+    }
+    let mut sample = String::with_capacity(SAMPLE_WINDOWS * SAMPLE_WINDOW_BYTES);
+    let span = text.len().saturating_sub(SAMPLE_WINDOW_BYTES);
+    for index in 0..SAMPLE_WINDOWS {
+        let mut start = span * index / (SAMPLE_WINDOWS - 1);
+        while start < text.len() && !text.is_char_boundary(start) {
+            start += 1;
+        }
+        let mut end = (start + SAMPLE_WINDOW_BYTES).min(text.len());
+        while end > start && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        sample.push_str(&text[start..end]);
+    }
+    sample
 }
 
 /// URL and UUID overhead: URLs chop into many tokens, UUIDs run ~8-10 tokens
@@ -248,7 +318,8 @@ fn special_overhead(text: &str) -> usize {
 /// ideographs, fullwidth forms, and CJK Extension B.
 fn is_cjk_char(c: char) -> bool {
     matches!(c,
-        '\u{3000}'..='\u{303f}'
+        '\u{1100}'..='\u{11ff}'
+        | '\u{3000}'..='\u{303f}'
         | '\u{3040}'..='\u{30ff}'
         | '\u{3400}'..='\u{4dbf}'
         | '\u{4e00}'..='\u{9fff}'
@@ -361,9 +432,9 @@ mod tests {
         // 4 (message) + ceil(4/4)=1 (role "user") + ceil(11/4)=3 (content)
         assert_eq!(counter.count_message(&msg), 8);
         // count_messages adds the +3 reply-priming overhead once
-        assert_eq!(counter.count_messages(&[msg.clone()]), 11);
+        assert_eq!(counter.count_messages(std::slice::from_ref(&msg)), 11);
         assert_eq!(
-            counter.count_messages(&[msg.clone()]),
+            counter.count_messages(std::slice::from_ref(&msg)),
             counter.count_message(&msg) + REPLY_OVERHEAD
         );
         // two messages: sum of per-message counts + 3
@@ -443,6 +514,80 @@ mod tests {
         let expected =
             MESSAGE_OVERHEAD + counter.count_text("user") + counter.count_text("tool says hi");
         assert_eq!(counter.count_message(&tr), expected);
+    }
+
+    #[test]
+    fn document_blocks_have_bounded_structural_price() {
+        let counter = EstimatingTokenCounter::new();
+        let blob = "A".repeat(100_000);
+        let msg = json!({
+            "role": "user",
+            "content": [{"type": "document", "source": {"type": "base64", "data": blob}}]
+        });
+        assert_eq!(
+            counter.count_message(&msg),
+            MESSAGE_OVERHEAD + counter.count_text("user") + DOCUMENT_BLOCK_TOKENS
+        );
+    }
+
+    #[test]
+    fn nested_tool_result_media_blocks_are_not_priced_as_base64_text() {
+        let counter = EstimatingTokenCounter::new();
+        let blob = "A".repeat(100_000);
+        let msg = json!({
+            "role": "user",
+            "content": [{
+                "type": "tool_result",
+                "content": [
+                    {"type": "text", "text": "done"},
+                    {"type": "image", "source": {"type": "base64", "data": blob}},
+                    {"type": "tool_result", "content": [
+                        {"type": "document", "source": {"type": "base64", "data": blob}}
+                    ]}
+                ]
+            }]
+        });
+        assert_eq!(
+            counter.count_message(&msg),
+            MESSAGE_OVERHEAD
+                + counter.count_text("user")
+                + counter.count_text("done")
+                + IMAGE_BLOCK_TOKENS
+                + DOCUMENT_BLOCK_TOKENS
+        );
+    }
+
+    #[test]
+    fn hangul_jamo_is_dense_script() {
+        let counter = EstimatingTokenCounter::new();
+        assert_eq!(counter.count_text("\u{1100}\u{1161}\u{11a8}"), 2);
+    }
+
+    #[test]
+    fn oversized_text_is_sampled_and_scaled_without_undercounting() {
+        let counter = EstimatingTokenCounter::new();
+        let unit = "alpha beta gamma delta ";
+        let large = unit.repeat(5000); // > 50 KiB, homogeneous prose
+        assert!(large.len() > 50 * 1024);
+        let sample = sample_for_estimate(&large);
+        assert!(sample.len() <= 17 * 1024, "sample must be bounded");
+        let exact_ratio_count = (large.chars().count() as f64 / CHARS_PER_TOKEN).ceil() as usize;
+        let estimated = counter.count_text(&large);
+        assert!(
+            estimated >= exact_ratio_count,
+            "conservative sampled estimate {estimated} undercounted {exact_ratio_count}"
+        );
+        assert!(
+            estimated <= exact_ratio_count + exact_ratio_count / 8 + 8,
+            "sampled estimate {estimated} is wildly high vs {exact_ratio_count}"
+        );
+    }
+
+    #[test]
+    fn exact_small_text_path_is_unchanged_at_boundary() {
+        let counter = EstimatingTokenCounter::new();
+        let text = "a".repeat(50 * 1024);
+        assert_eq!(counter.count_text(&text), 12_800);
     }
 
     #[test]

@@ -586,10 +586,13 @@ name = "headroom-mcp"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
  "headroom-core",
  "headroom-store",
+ "reqwest",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -604,8 +607,12 @@ dependencies = [
  "headroom-store",
  "reqwest",
  "serde_json",
+ "sha2",
+ "subtle",
  "thiserror",
  "tokio",
+ "tower",
+ "url",
 ]
 
 [[package]]

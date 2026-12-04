@@ -55,6 +55,15 @@ static MARKER_HASH_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?:<<ccr:|hash=)([a-f0-9]{12,24})").expect("MARKER_HASH_RE must compile")
 });
 
+static EXTRACT_POINTER_HASH_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)<<ccr:\s*([a-f0-9]{12,24})[,>\s]")
+        .expect("EXTRACT_POINTER_HASH_RE must compile")
+});
+static EXTRACT_HASH_FIELD_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:\bhash\s*=\s*|Retrieve\s+(?:more|original):\s*hash\s*=\s*)([a-f0-9]{12,24})")
+        .expect("EXTRACT_HASH_FIELD_RE must compile")
+});
+
 /// SHA-256 of 'original', lowercase hex, truncated to 24 chars.
 ///
 /// The Python compression store keys entries this way: sha256(...)[:24].
@@ -161,6 +170,41 @@ pub fn elided_marker(count: usize, description: &str, hash: &str) -> String {
         "\n[{} {} elided. Retrieve original: hash={}]",
         count, description, hash
     )
+}
+
+/// Extract the first valid CCR hash from any supported spelling.
+///
+/// Accepts bare 12-24 hex hashes, `<<ccr:HASH>>` pointers with optional
+/// comma/space-separated suffixes, `hash=HASH` and the load-bearing
+/// `Retrieve more/original: hash=HASH` phrases, and JSON objects of the form
+/// `{"hash":"HASH"}`. Hex case is normalized to lowercase. Regexes use only
+/// linear-time constructs supported by the `regex` crate.
+pub fn extract_ccr_hash(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    if (12..=24).contains(&trimmed.len())
+        && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Some(trimmed.to_ascii_lowercase());
+    }
+    if trimmed.starts_with('{') {
+        if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) {
+            if let Some(Value::String(hash)) = obj.get("hash") {
+                let hash = hash.trim();
+                if (12..=24).contains(&hash.len())
+                    && hash.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    return Some(hash.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    if let Some(caps) = EXTRACT_POINTER_HASH_RE.captures(trimmed) {
+        return Some(caps[1].to_ascii_lowercase());
+    }
+    if let Some(caps) = EXTRACT_HASH_FIELD_RE.captures(trimmed) {
+        return Some(caps[1].to_ascii_lowercase());
+    }
+    None
 }
 
 /// True if 'text' carries any CCR marker (retrieval phrase or '<<ccr:...>>').
@@ -383,6 +427,47 @@ mod tests {
         // a longer hex run is captured greedily up to 24 chars
         let long = format!("hash={}", "a".repeat(30));
         assert_eq!(find_marker_hashes(&long), vec!["a".repeat(24)]);
+    }
+
+    #[test]
+    fn extract_ccr_hash_accepts_all_supported_forms_and_normalizes() {
+        let upper = H24.to_uppercase();
+        assert_eq!(extract_ccr_hash(H12), Some(H12.to_string()));
+        assert_eq!(extract_ccr_hash(&upper), Some(H24.to_string()));
+        assert_eq!(extract_ccr_hash(&pointer_marker(H12)), Some(H12.to_string()));
+        assert_eq!(
+            extract_ccr_hash(&format!("<<ccr:{},base64,4.5KB>>", H12.to_uppercase())),
+            Some(H12.to_string())
+        );
+        assert_eq!(
+            extract_ccr_hash(&row_drop_marker(H12, 3)),
+            Some(H12.to_string())
+        );
+        assert_eq!(
+            extract_ccr_hash(&format!("Retrieve original: hash={}", H24.to_uppercase())),
+            Some(H24.to_string())
+        );
+        assert_eq!(
+            extract_ccr_hash(&format!("Retrieve more: hash={H24}")),
+            Some(H24.to_string())
+        );
+        assert_eq!(
+            extract_ccr_hash(&format!("hash={H24}")),
+            Some(H24.to_string())
+        );
+        assert_eq!(
+            extract_ccr_hash(&format!("{{\"hash\":\"{}\"}}", H24.to_uppercase())),
+            Some(H24.to_string())
+        );
+    }
+
+    #[test]
+    fn extract_ccr_hash_rejects_invalid_or_missing_hashes() {
+        assert_eq!(extract_ccr_hash(""), None);
+        assert_eq!(extract_ccr_hash("abc123"), None);
+        assert_eq!(extract_ccr_hash("hash=not-hex"), None);
+        assert_eq!(extract_ccr_hash("{\"hash\":\"abc\"}"), None);
+        assert_eq!(extract_ccr_hash("plain text"), None);
     }
 
     #[test]

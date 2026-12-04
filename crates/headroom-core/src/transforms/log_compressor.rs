@@ -215,13 +215,48 @@ impl LogCompressor {
             };
         }
 
-        let body: Vec<String> = out
+        let emitted: HashSet<usize> = out
+            .iter()
+            .filter_map(|o| match o {
+                OutLine::Original(j) => Some(*j),
+                OutLine::Inserted(_) => None,
+            })
+            .collect();
+        let mut omitted_levels = [0usize; 4]; // ERROR, FAIL, WARN, INFO
+        let mut omitted = 0usize;
+        for (index, line) in lines.iter().enumerate() {
+            if emitted.contains(&index) {
+                continue;
+            }
+            omitted += 1;
+            match severity_of_dropped_line(line) {
+                Some("ERROR") => omitted_levels[0] += 1,
+                Some("FAIL") => omitted_levels[1] += 1,
+                Some("WARN") => omitted_levels[2] += 1,
+                Some("INFO") => omitted_levels[3] += 1,
+                _ => {}
+            }
+        }
+        let mut body: Vec<String> = out
             .iter()
             .map(|o| match o {
                 OutLine::Original(j) => lines[*j].to_string(),
                 OutLine::Inserted(s) => s.clone(),
             })
             .collect();
+        if omitted > 0 {
+            let parts: Vec<String> = ["ERROR", "FAIL", "WARN", "INFO"]
+                .iter()
+                .zip(omitted_levels)
+                .filter(|(_, count)| *count > 0)
+                .map(|(name, count)| format!("{count} {name}"))
+                .collect();
+            if parts.is_empty() {
+                body.push(format!("[{omitted} lines omitted]"));
+            } else {
+                body.push(format!("[{omitted} lines omitted: {}]", parts.join(", ")));
+            }
+        }
         let compressed_line_count = body.len();
         let compression_ratio = if original_line_count > 0 {
             compressed_line_count as f64 / original_line_count as f64
@@ -518,6 +553,28 @@ fn find_trace_blocks(classes: &[LineClass]) -> Vec<(usize, usize)> {
     blocks
 }
 
+/// Severity of a dropped line for the omission marker. Counting happens only
+/// after retained line identities are known, so retained errors are never
+/// advertised as omitted.
+fn severity_of_dropped_line(line: &str) -> Option<&'static str> {
+    let tokens: Vec<String> = line
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    if tokens.iter().any(|t| matches!(t.as_str(), "error" | "fatal" | "critical")) {
+        Some("ERROR")
+    } else if tokens.iter().any(|t| matches!(t.as_str(), "fail" | "failed" | "failure")) {
+        Some("FAIL")
+    } else if tokens.iter().any(|t| matches!(t.as_str(), "warn" | "warning" | "deprecated")) {
+        Some("WARN")
+    } else if tokens.iter().any(|t| t == "info") {
+        Some("INFO")
+    } else {
+        None
+    }
+}
+
 /// Normalized warning text: trimmed, whitespace-collapsed, lowercased.
 fn normalize_ws(line: &str) -> String {
     line.split_whitespace()
@@ -569,9 +626,7 @@ mod tests {
             "============================= test session starts ==============================",
             "collected 30 items",
         ];
-        for _ in 0..25 {
-            lines.push("tests/test_ok.py .");
-        }
+        lines.extend(std::iter::repeat_n("tests/test_ok.py .", 25));
         lines.extend([
             "=================================== FAILURES ===================================",
             "_________________________________ test_widget _________________________________",
@@ -600,16 +655,17 @@ mod tests {
             .contains("Traceback (most recent call last):"));
         assert!(!result.compressed.contains("tests/test_ok.py ."));
         assert_eq!(result.original_line_count, 37);
-        assert_eq!(result.compressed_line_count, 7);
+        assert_eq!(result.compressed_line_count, 8);
         assert_eq!(result.cache_key, None, "37 < 50 lines -> no CCR");
     }
 
     #[test]
     fn cargo_log_keeps_errors_and_dedupes_warnings() {
         let mut lines: Vec<&str> = vec!["Compiling headroom-core v0.1.0 (/home/user/headroom)"];
-        for _ in 0..30 {
-            lines.push("checking filler item for the build log");
-        }
+        lines.extend(std::iter::repeat_n(
+            "checking filler item for the build log",
+            30,
+        ));
         lines.extend([
             "warning: unused variable: `x`",
             "warning: unused variable: `x`",
@@ -641,7 +697,7 @@ mod tests {
             "error context kept"
         );
         assert!(!result.compressed.contains("checking filler item"));
-        assert_eq!(result.compressed_line_count, 8);
+        assert_eq!(result.compressed_line_count, 9);
         assert_eq!(result.cache_key, None, "40 < 50 lines -> no CCR");
     }
 
@@ -653,11 +709,10 @@ mod tests {
             r#"  File "/app/src/worker.py", line 9, in handle"#,
             r#"  File "/app/src/task.py", line 3, in execute"#,
         ];
-        for _ in 0..25 {
-            lines.push(
-                r#"  File "/usr/lib/python3.11/site-packages/requests/api.py", line 115, in get"#,
-            );
-        }
+        lines.extend(std::iter::repeat_n(
+            r#"  File "/usr/lib/python3.11/site-packages/requests/api.py", line 115, in get"#,
+            25,
+        ));
         lines.extend([
             r#"  File "/app/src/app.py", line 20, in main"#,
             r#"  File "/app/src/entry.py", line 2, in start"#,
@@ -677,15 +732,13 @@ mod tests {
             "runtime frames dropped"
         );
         assert!(result.compressed.contains("ValueError: invalid input"));
-        assert_eq!(result.compressed_line_count, 9); // header + 5 frames + marker + 2 errors
+        assert_eq!(result.compressed_line_count, 10); // header + frames + markers + errors
     }
 
     #[test]
     fn warnings_are_deduplicated() {
         let mut lines: Vec<&str> = Vec::new();
-        for _ in 0..10 {
-            lines.push("warning: unused variable: `x`");
-        }
+        lines.extend(std::iter::repeat_n("warning: unused variable: `x`", 10));
         lines.extend([
             "warning: deprecated API usage detected",
             "warning: disk space is almost full",
@@ -719,7 +772,7 @@ mod tests {
         assert!(result.compressed.contains("error: failure number 4"));
         assert!(!result.compressed.contains("error: failure number 1"));
         assert!(!result.compressed.contains("error: failure number 2"));
-        assert_eq!(result.compressed_line_count, 6); // 2 errors + 3 + 1 context lines
+        assert_eq!(result.compressed_line_count, 7); // 2 errors + context + omission marker
     }
 
     #[test]
@@ -733,8 +786,8 @@ mod tests {
             ..Default::default()
         });
         let result = compressor.compress(&content, "", 1.0);
-        assert_eq!(result.compressed_line_count, 10);
-        assert_eq!(result.compressed.lines().count(), 10);
+        assert_eq!(result.compressed_line_count, 11);
+        assert_eq!(result.compressed.lines().count(), 11);
     }
 
     #[test]
@@ -755,13 +808,13 @@ mod tests {
         assert_eq!(content.lines().count(), 60);
         let compressor = LogCompressor::default();
         let result = compressor.compress(&content, "", 1.0);
-        assert_eq!(result.compressed_line_count, 9);
+        assert_eq!(result.compressed_line_count, 10);
         assert!(result
             .compressed
-            .contains("[9 of 60 lines shown. Retrieve original: hash="));
+            .contains("[10 of 60 lines shown. Retrieve original: hash="));
         assert_eq!(result.cache_key, Some(ccr::ccr_hash(&content)));
         assert!(!result.compressed.contains("filler line 20 of"));
-        assert!(result.compression_ratio < 0.16);
+        assert!(result.compression_ratio < 0.18);
     }
 
     #[test]
@@ -804,7 +857,7 @@ mod tests {
     fn generic_log_detected() {
         let content = "just some text\nwith no format markers\nending plainly here";
         let compressor = LogCompressor::default();
-        let result = compressor.compress(&content, "", 1.0);
+        let result = compressor.compress(content, "", 1.0);
         assert_eq!(result.format_detected, LogFormat::Generic);
         assert_eq!(result.compressed, content, "nothing kept -> passthrough");
     }
@@ -823,4 +876,42 @@ mod tests {
         let second = compressor.compress(&content, "context", 1.5);
         assert_eq!(first, second);
     }
+
+    #[test]
+    fn omission_marker_counts_dropped_levels_only() {
+        let mut lines: Vec<String> = (0..20).map(|i| format!("INFO setup detail {i}")).collect();
+        lines.push("ERROR retained failure".to_string());
+        lines.push("warning: retained warning".to_string());
+        lines.push("WARN dropped helper".to_string());
+        lines.push("FAILED dropped test".to_string());
+        lines.push("Finished".to_string());
+        let content = lines.join("\n");
+        let compressor = LogCompressor::new(LogCompressorConfig {
+            max_errors: 1,
+            error_context_lines: 0,
+            keep_last_error: false,
+            max_warnings: 1,
+            ..Default::default()
+        });
+        let result = compressor.compress(&content, "", 1.0);
+        let marker = result
+            .compressed
+            .lines()
+            .find(|line| line.contains("lines omitted"))
+            .expect("omission marker");
+        assert!(marker.contains("1 FAIL"), "{marker}");
+        assert!(marker.contains("1 WARN"), "{marker}");
+        assert!(marker.contains("20 INFO"), "{marker}");
+        assert!(!marker.contains("1 ERROR"), "retained error miscounted: {marker}");
+    }
+
+    #[test]
+    fn omission_marker_is_bare_without_recognized_levels() {
+        let mut lines: Vec<String> = (0..20).map(|i| format!("plain debug detail {i}")).collect();
+        lines.push("error: retained anchor".to_string());
+        let content = lines.join("\n");
+        let result = LogCompressor::default().compress(&content, "", 1.0);
+        assert!(result.compressed.contains("[20 lines omitted]"));
+    }
+
 }

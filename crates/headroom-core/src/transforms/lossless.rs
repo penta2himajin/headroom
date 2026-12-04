@@ -14,6 +14,10 @@
 //!   the compact form is strictly shorter; key order is preserved via the
 //!   `preserve_order` serde_json feature.
 
+use std::sync::LazyLock;
+
+use regex::Regex;
+
 use super::join_lines;
 
 /// Folds runs of `path:line:content` rows for the same path into one
@@ -69,17 +73,128 @@ fn flush_group(out: &mut Vec<String>, group: Option<(String, Vec<String>)>) {
     }
 }
 
+/// Timestamp shapes that can superficially split as `path:line:content`.
+static TIMESTAMP_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?x)^(?:",
+        r"\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2}|",          // Go log
+        r"\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}:\d{2}|",        // ISO-ish
+        r"\d{2}/[A-Za-z]{3}/\d{4}:\d{2}:\d{2}:\d{2}|",      // nginx access
+        r"[IWEF]\d{4}\s+\d{2}:\d{2}:\d{2}|",                // klog
+        r"[IWEF],\s+\[\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}:\d{2}", // Ruby Logger
+        r")"
+    ))
+    .expect("timestamp guard regex must compile")
+});
+
 /// Splits a `path:line:content` grep row; `None` for anything else.
+///
+/// The parser searches for a colon followed by an all-digit line number and
+/// a second colon, rather than blindly taking the first colon. That keeps
+/// Windows drive-letter paths (`C:\src\main.rs:10:text`) intact. Lines that
+/// are really log timestamps or markup are rejected before this fold can
+/// relabel them as grep output.
 fn parse_grep_line(line: &str) -> Option<(&str, &str, &str)> {
-    let (path, rest) = line.split_once(':')?;
-    if path.is_empty() {
+    let trimmed = line.trim_start();
+    if trimmed.is_empty()
+        || trimmed.starts_with('<')
+        || trimmed.starts_with("```")
+        || TIMESTAMP_LINE_RE.is_match(trimmed)
+    {
         return None;
     }
-    let (lineno, content) = rest.split_once(':')?;
-    if lineno.is_empty() || !lineno.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
+
+    let bytes = line.as_bytes();
+    for first in memchr_positions(b':', bytes) {
+        let second_start = first + 1;
+        let Some(second_rel) = bytes[second_start..].iter().position(|&b| b == b':') else {
+            break;
+        };
+        let second = second_start + second_rel;
+        let path = &line[..first];
+        let lineno = &line[second_start..second];
+        let content = &line[second + 1..];
+        if path.is_empty()
+            || lineno.is_empty()
+            || !lineno.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            continue;
+        }
+        if looks_like_clock_split(path, lineno, content) {
+            return None;
+        }
+        return Some((path, lineno, content));
     }
-    Some((path, lineno, content))
+    None
+}
+
+fn memchr_positions(needle: u8, haystack: &[u8]) -> Vec<usize> {
+    haystack
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &b)| (b == needle).then_some(i))
+        .collect()
+}
+
+/// `HH:MM:SS`-shaped accidental split: `path` ends in the hour, `lineno` is
+/// the minute, and `content` begins with the seconds field.
+fn looks_like_clock_split(path: &str, lineno: &str, content: &str) -> bool {
+    if lineno.len() != 2 || lineno.parse::<u8>().unwrap_or(99) > 59 {
+        return false;
+    }
+    let Some(hour_text) = path.chars().rev().take(2).collect::<Vec<_>>().into_iter().rev().collect::<String>().parse::<u8>().ok().map(|_| &path[path.len().saturating_sub(2)..]) else {
+        return false;
+    };
+    if hour_text.parse::<u8>().unwrap_or(99) > 23 {
+        return false;
+    }
+    let second: String = content.chars().take(2).collect();
+    second.len() == 2
+        && second.bytes().all(|b| b.is_ascii_digit())
+        && second.parse::<u8>().unwrap_or(99) <= 59
+        && content
+            .chars()
+            .nth(2)
+            .is_none_or(|c| !c.is_ascii_digit())
+}
+
+/// Removes git `index <hex>..<hex>` bookkeeping lines from true unified
+/// diffs. Non-diff text is returned byte-for-byte because this fold is
+/// subtractive and has no local inverse.
+pub fn strip_diff_index_lines(text: &str) -> String {
+    if !looks_like_unified_diff(text) {
+        return text.to_string();
+    }
+    let lines: Vec<String> = text
+        .lines()
+        .filter(|line| !is_diff_index_line(line))
+        .map(str::to_string)
+        .collect();
+    join_lines(&lines, text)
+}
+
+fn looks_like_unified_diff(text: &str) -> bool {
+    text.lines().any(|line| line.starts_with("diff --git "))
+        || (text.lines().any(|line| line.starts_with("--- "))
+            && text.lines().any(|line| line.starts_with("+++ ")))
+}
+
+fn is_diff_index_line(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("index ") else {
+        return false;
+    };
+    let Some((left, right)) = rest.split_once("..") else {
+        return false;
+    };
+    let right_hex: String = right.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+    !left.is_empty()
+        && left.bytes().all(|b| b.is_ascii_hexdigit())
+        && !right_hex.is_empty()
+        && right.starts_with(&right_hex)
+        && right[right_hex.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| c.is_whitespace())
 }
 
 /// Removes ANSI escape sequences: CSI (`ESC [ params letter`), OSC
@@ -214,6 +329,45 @@ mod tests {
     fn fold_grep_heading_keeps_single_rows_and_prose() {
         let text = "just prose\nsrc/a.rs:1:only one row\nmore prose\n";
         assert_eq!(fold_grep_heading(text), text);
+    }
+
+    #[test]
+    fn grep_fold_supports_windows_and_backslash_paths() {
+        let text = "C:\\repo\\src\\main.rs:10:fn main() {}\nC:\\repo\\src\\main.rs:12:println!(\"hi\");\nsrc\\lib.rs:1:pub mod x;\nsrc\\lib.rs:2:pub mod y;\n";
+        let out = fold_grep_heading(text);
+        assert!(out.contains("C:\\repo\\src\\main.rs:\n  10:fn main() {}\n  12:println!(\"hi\");"));
+        assert!(out.contains("src\\lib.rs:\n  1:pub mod x;\n  2:pub mod y;"));
+    }
+
+    #[test]
+    fn grep_fold_rejects_timestamp_shapes() {
+        let samples = [
+            "2026/12/03 10:20:30 startup complete\n2026/12/03 10:20:31 ready\n",
+            "2026-12-03T10:20:30 INFO startup\n2026-12-03T10:20:31 INFO ready\n",
+            "I1203 10:20:30.123456 worker started\nI1203 10:20:31.123456 worker ready\n",
+            "I, [2026-12-03 10:20:30] INFO -- startup\nI, [2026-12-03 10:20:31] INFO -- ready\n",
+            "prefix 10:20:30 clock text\nprefix 10:20:31 clock text\n",
+        ];
+        for sample in samples {
+            assert_eq!(fold_grep_heading(sample), sample, "timestamp folded: {sample:?}");
+        }
+    }
+
+    #[test]
+    fn grep_fold_rejects_markup_lines() {
+        let text = "<div:10:content>\n<span:12:more>\n```rust\nsrc/a.rs:1:x\n```\n";
+        assert_eq!(fold_grep_heading(text), text);
+    }
+
+    #[test]
+    fn diff_index_lines_strip_only_from_real_diffs() {
+        let diff = "diff --git a/x b/x\nindex 1111111..2222222 100644\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n";
+        assert_eq!(
+            strip_diff_index_lines(diff),
+            "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n"
+        );
+        let prose = "release notes\nindex 1111111..2222222 100644\nnot a diff\n";
+        assert_eq!(strip_diff_index_lines(prose), prose);
     }
 
     #[test]

@@ -1,0 +1,438 @@
+use std::net::SocketAddr;
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex};
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use headroom_proxy::compress_request::RequestCompressConfig;
+use headroom_proxy::server::{build_router, ProxyState};
+use headroom_proxy::upstream::{ForwardOptions, Upstream};
+use headroom_store::ccr::CompressionStore;
+use headroom_store::ledger::SavingsLedger;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::Mutex as AsyncMutex;
+use tower::ServiceExt;
+
+static ENV_LOCK: AsyncMutex<()> = AsyncMutex::const_new(());
+
+struct EnvGuard {
+    _lock: tokio::sync::MutexGuard<'static, ()>,
+    saved: Vec<(&'static str, Option<String>)>,
+}
+
+impl EnvGuard {
+    async fn acquire(keys: &[&'static str]) -> Self {
+        let lock = ENV_LOCK.lock().await;
+        let saved = keys
+            .iter()
+            .map(|key| (*key, std::env::var(key).ok()))
+            .collect();
+        Self { _lock: lock, saved }
+    }
+
+    fn set_var(&self, key: &'static str, value: &str) {
+        debug_assert!(self.saved.iter().any(|(tracked, _)| *tracked == key));
+        std::env::set_var(key, value);
+    }
+
+    fn remove_var(&self, key: &'static str) {
+        debug_assert!(self.saved.iter().any(|(tracked, _)| *tracked == key));
+        std::env::remove_var(key);
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        for (key, original) in self.saved.iter().rev() {
+            match original {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
+}
+
+const PROXY_ENV_KEYS: &[&str] = &[
+    "HEADROOM_PROXY_TOKEN",
+    "HEADROOM_ALLOWED_ORIGINS",
+    "HEADROOM_ALLOW_PRIVATE_UPSTREAM",
+    "HEADROOM_MODEL_ROUTER_ENABLED",
+    "HEADROOM_MODEL_ROUTER_LOG_ONLY",
+    "HEADROOM_MODEL_ROUTES",
+    "HEADROOM_PROTECT_TOOL_RESULTS",
+];
+
+async fn isolated_proxy_env() -> EnvGuard {
+    let guard = EnvGuard::acquire(PROXY_ENV_KEYS).await;
+    for key in PROXY_ENV_KEYS {
+        guard.remove_var(key);
+    }
+    guard
+}
+
+fn test_state(upstream: &str) -> Arc<ProxyState> {
+    let ledger_path = std::env::temp_dir().join(format!(
+        "headroom-proxy-test-{}-{}.jsonl",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    Arc::new(ProxyState {
+        config: RequestCompressConfig::default(),
+        upstream: Upstream::new(upstream.into(), upstream.into()).unwrap(),
+        store: Some(CompressionStore::open_memory().unwrap()),
+        ledger: SavingsLedger::open(ledger_path),
+        started: std::time::Instant::now(),
+        version: "test",
+        requests_total: AtomicU64::new(0),
+        requests_compressed: AtomicU64::new(0),
+        tokens_saved_total: AtomicU64::new(0),
+        errors_total: AtomicU64::new(0),
+        by_client: Mutex::new(Default::default()),
+        rate_limiter: headroom_proxy::rate_limit::RateLimiter::new(None, None),
+        budget: None,
+        metrics: headroom_proxy::metrics::Metrics::new(),
+        sessions: headroom_proxy::session::SessionTracker::new(),
+        cache_mode: true,
+    })
+}
+
+async fn read_http_request(socket: &mut tokio::net::TcpStream) -> String {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    loop {
+        let n = socket.read(&mut tmp).await.unwrap();
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(head_end) = find_subslice(&buf, b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+            let len = head
+                .lines()
+                .find_map(|l| l.split_once(':'))
+                .filter(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            if buf.len() >= head_end + 4 + len {
+                break;
+            }
+        }
+        if buf.len() > 1024 * 1024 {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&buf).to_string()
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+async fn spawn_sequence(responses: Vec<&'static str>) -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_task = Arc::clone(&seen);
+    tokio::spawn(async move {
+        for response in responses {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let req = read_http_request(&mut socket).await;
+            seen_task.lock().unwrap().push(req);
+            socket.write_all(response.as_bytes()).await.unwrap();
+            let _ = socket.shutdown().await;
+        }
+    });
+    (addr, seen)
+}
+
+fn json_response() -> &'static str {
+    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}"
+}
+
+#[tokio::test]
+async fn upstream_retries_429_strips_dynamic_headers_and_avoids_duplicate_v1() {
+    let (addr, seen) = spawn_sequence(vec![
+        "HTTP/1.1 429 Too Many Requests\r\nretry-after: 0\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+        json_response(),
+    ]).await;
+    let upstream = Upstream::new(format!("http://{addr}/v1"), format!("http://{addr}/v1")).unwrap();
+    let headers = vec![
+        (
+            "connection".to_string(),
+            "X-Dynamic, keep-alive".to_string(),
+        ),
+        ("x-dynamic".to_string(), "drop".to_string()),
+        ("content-encoding".to_string(), "gzip".to_string()),
+        ("x-headroom-token".to_string(), "drop".to_string()),
+        ("authorization".to_string(), "Bearer keep".to_string()),
+    ];
+    let resp = upstream
+        .forward_with_base(
+            headroom_proxy::upstream::Api::Anthropic,
+            axum::http::Method::POST,
+            "/v1/messages",
+            &headers,
+            bytes::Bytes::from_static(b"{}"),
+            ForwardOptions {
+                base_override: None,
+                strip_content_encoding: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2, "429 must be retried once");
+    assert!(
+        seen[1].starts_with("POST /v1/messages "),
+        "no duplicate /v1: {}",
+        seen[1]
+    );
+    assert!(!seen[1].to_ascii_lowercase().contains("x-dynamic"));
+    assert!(!seen[1].to_ascii_lowercase().contains("content-encoding"));
+    assert!(!seen[1].to_ascii_lowercase().contains("x-headroom-token"));
+    assert!(seen[1]
+        .to_ascii_lowercase()
+        .contains("authorization: bearer keep"));
+}
+
+#[tokio::test]
+async fn security_favicon_compress_retrieve_and_stats_endpoints() {
+    let _env = isolated_proxy_env().await;
+    _env.set_var("HEADROOM_PROXY_TOKEN", "secret");
+    let state = test_state("http://127.0.0.1:9");
+    let app = build_router(state);
+
+    let get = |path: &str, token: bool, origin: Option<&str>| {
+        let mut b = Request::builder().method("GET").uri(path);
+        if token {
+            b = b.header("authorization", "Bearer secret");
+        }
+        if let Some(o) = origin {
+            b = b.header("origin", o);
+        }
+        b.body(Body::empty()).unwrap()
+    };
+    assert_eq!(
+        app.clone()
+            .oneshot(get("/stats", false, None))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(get("/livez", false, None))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(get("/stats", true, Some("https://evil.example")))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(get("/favicon.ico", true, None))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/compress")
+                .header("authorization", "Bearer secret")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"model":"claude-sonnet","messages":[{"role":"user","content":"hello"}]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(v.get("messages").is_some());
+    assert!(v.get("tokens_before").is_some());
+    assert!(v.get("tokens_saved").is_some());
+    assert!(v.get("transforms").is_some());
+
+    let resp = app
+        .clone()
+        .oneshot(get("/v1/retrieve/stats", true, None))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(v["entries"], serde_json::json!(0));
+    assert!(v["max_entries"].as_u64().unwrap() > 0);
+    assert!(v["ttl_secs"].as_u64().unwrap() > 0);
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/retrieve")
+                .header("authorization", "Bearer secret")
+                .body(Body::from(r#"{"hash":"aaaaaaaaaaaa"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(v["status"], serde_json::json!("miss"));
+
+    let resp = app
+        .clone()
+        .oneshot(get("/stats", true, None))
+        .await
+        .unwrap();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(v["tokens"]["new_input_tokens"], serde_json::json!(0));
+    assert_eq!(
+        v["tokens"]["new_input_savings_percent"],
+        serde_json::json!(0.0)
+    );
+    assert!(v.get("per_project").is_some());
+}
+
+#[tokio::test]
+async fn ssrf_override_is_bad_request_and_private_opt_in_routes_to_override() {
+    let _env = isolated_proxy_env().await;
+    _env.remove_var("HEADROOM_ALLOW_PRIVATE_UPSTREAM");
+    let state = test_state("http://127.0.0.1:9");
+    let app = build_router(state);
+    let body = r#"{"model":"claude-sonnet","messages":[{"role":"user","content":"hi"}]}"#;
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/messages")
+                .header("content-type", "application/json")
+                .header("x-headroom-base-url", "http://127.0.0.1:1")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    _env.set_var("HEADROOM_ALLOW_PRIVATE_UPSTREAM", "1");
+    let (addr, seen) = spawn_sequence(vec![json_response()]).await;
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/messages")
+                .header("content-type", "application/json")
+                .header("x-headroom-base-url", format!("http://{addr}/v1"))
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert!(seen.lock().unwrap()[0].starts_with("POST /v1/messages "));
+}
+
+#[tokio::test]
+async fn model_router_rewrites_anthropic_model_and_marks_response() {
+    let _env = isolated_proxy_env().await;
+    _env.set_var("HEADROOM_MODEL_ROUTER_ENABLED", "1");
+    _env.set_var(
+        "HEADROOM_MODEL_ROUTES",
+        r#"[{"match_model_prefix":"claude-opus","target_model":"claude-haiku","reason":"test"}]"#,
+    );
+    let (addr, seen) = spawn_sequence(vec![json_response()]).await;
+    let state = test_state(&format!("http://{addr}"));
+    let app = build_router(state);
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/messages")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"model":"claude-opus-4-5","messages":[{"role":"user","content":"hi"}]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers().get("x-headroom-routed-model").unwrap(),
+        "claude-haiku"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert!(seen.lock().unwrap()[0].contains("claude-haiku"));
+}
+
+#[tokio::test]
+async fn model_router_ignores_non_object_json_bodies_without_panic() {
+    let _env = isolated_proxy_env().await;
+    _env.set_var("HEADROOM_MODEL_ROUTER_ENABLED", "1");
+    _env.set_var(
+        "HEADROOM_MODEL_ROUTES",
+        r#"[{"target_model":"claude-haiku","reason":"catch all"}]"#,
+    );
+    let (addr, seen) = spawn_sequence(vec![json_response(), json_response()]).await;
+    let state = test_state(&format!("http://{addr}"));
+    let app = build_router(state);
+
+    for body in ["[]", r#""x""#] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/messages")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "body {body} must forward without panic"
+        );
+        assert!(resp.headers().get("x-headroom-routed-model").is_none());
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert!(seen[0].contains("[]"));
+    assert!(seen[1].contains(r#""x""#));
+}
