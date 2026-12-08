@@ -710,13 +710,9 @@ async fn handle_provider_request(
     };
     let (forward_body, summary) =
         match compress_request_body(&parsed, format, &config, state.store.as_ref()) {
-            Ok(CompressOutcome::Compressed { mut body, summary }) => {
+            Ok(CompressOutcome::Compressed { body, summary }) => {
                 state.requests_compressed.fetch_add(1, Ordering::Relaxed);
                 state.metrics.inc("headroom_compressed_total", &[]);
-                if !summary.ccr_hashes.is_empty() {
-                    crate::compress_request::inject_retrieve_tool(&mut body, format);
-                    state.metrics.inc("headroom_retrieve_tool_injected", &[]);
-                }
                 (serde_json::to_vec(&body).unwrap_or_default(), Some(summary))
             }
             Ok(CompressOutcome::Unchanged { .. }) => (original_or_transformed, None),
