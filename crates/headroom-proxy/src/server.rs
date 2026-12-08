@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use axum::body::Body;
-use axum::extract::{Path, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::Response;
@@ -37,6 +37,13 @@ use crate::upstream::{
 };
 
 pub type CcrStore = CompressionStore;
+
+/// Request body cap for every route. Without it, axum's `Bytes` extractor
+/// rejects bodies over 2 MiB with 413, which long Claude Code contexts and
+/// base64 images exceed. 128 MiB covers the Anthropic Messages API's request
+/// limit (128 MB since 2026-10-28), so the proxy never rejects a body the
+/// provider would accept.
+const MAX_BODY_BYTES: usize = 128 * 1024 * 1024;
 
 /// Constructor configuration for embedders. The CLI may still construct
 /// `ProxyState` directly; keep every `ProxyState` field additive-free for that
@@ -192,6 +199,7 @@ pub fn build_router(state: SharedState) -> Router {
         )
         .route("/p/{project}/{*rest}", any(project_passthrough))
         .fallback(any(passthrough))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(middleware::from_fn(security_middleware))
         .with_state(state)
 }
@@ -1023,7 +1031,7 @@ async fn passthrough_inner(state: SharedState, req: Request, path_query: String)
         Err(resp) => return *resp,
     };
     let headers = header_vec(req.headers());
-    let body = match axum::body::to_bytes(req.into_body(), 64 * 1024 * 1024).await {
+    let body = match axum::body::to_bytes(req.into_body(), MAX_BODY_BYTES).await {
         Ok(b) => b,
         Err(_) => return error_response(StatusCode::BAD_REQUEST, "body read failed"),
     };
