@@ -112,15 +112,15 @@ async fn read_http_request(socket: &mut tokio::net::TcpStream) -> String {
             let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
             let len = head
                 .lines()
-                .find_map(|l| l.split_once(':'))
-                .filter(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                .filter_map(|l| l.split_once(':'))
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
                 .and_then(|(_, v)| v.trim().parse::<usize>().ok())
                 .unwrap_or(0);
             if buf.len() >= head_end + 4 + len {
                 break;
             }
         }
-        if buf.len() > 1024 * 1024 {
+        if buf.len() > 16 * 1024 * 1024 {
             break;
         }
     }
@@ -435,4 +435,36 @@ async fn model_router_ignores_non_object_json_bodies_without_panic() {
     assert_eq!(seen.len(), 2);
     assert!(seen[0].contains("[]"));
     assert!(seen[1].contains(r#""x""#));
+}
+
+#[tokio::test]
+async fn anthropic_messages_accepts_bodies_over_axum_default_2mib() {
+    let _env = isolated_proxy_env().await;
+    let (addr, seen) = spawn_sequence(vec![json_response()]).await;
+    let state = test_state(&format!("http://{addr}"));
+    let app = build_router(state);
+    // Long Claude Code contexts and base64 images routinely exceed axum's
+    // 2 MiB `Bytes` extractor default.
+    let text = "a".repeat(3 * 1024 * 1024);
+    let body = serde_json::json!({
+        "model": "claude-sonnet",
+        "messages": [{"role": "user", "content": text}],
+    })
+    .to_string();
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/messages")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert!(seen[0].len() > 3 * 1024 * 1024, "full body forwarded");
 }
