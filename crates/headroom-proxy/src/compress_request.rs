@@ -396,9 +396,31 @@ pub(crate) fn compress_text_in_place(
         | ContentType::StructuredConfig
         | ContentType::SourceCode => return Ok(false),
         ContentType::PlainText => {
+            // Lossy like Kompress, so follow its contract: stash the original
+            // and append the word-count retrieval marker, or pass through when
+            // the marked text is not smaller.
             let r = TextCrusher::default().compress(&original, query, None);
+            let hash = headroom_core::ccr::ccr_hash(&original);
+            let marked = r.compressed.clone()
+                + &headroom_core::ccr::kompress_words_marker(
+                    original.split_whitespace().count(),
+                    r.compressed.split_whitespace().count(),
+                    original.matches('\n').count() + 1,
+                    &hash,
+                );
+            if marked.len() >= original.len() {
+                return Ok(false);
+            }
+            stash(
+                store,
+                &hash,
+                &original,
+                &r.compressed,
+                "text_crusher",
+                summary,
+            )?;
             summary.strategies.push("text_crusher".into());
-            r.compressed
+            marked
         }
     };
 
