@@ -24,6 +24,8 @@ pub const EXCLUDE_TOOLS: &[&str] = &[
     "write",
     "edit",
     "skill",
+    "WebSearch",
+    "WebFetch",
     "web_search",
     "web_fetch",
     "headroom_retrieve",
