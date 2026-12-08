@@ -436,3 +436,81 @@ async fn model_router_ignores_non_object_json_bodies_without_panic() {
     assert!(seen[0].contains("[]"));
     assert!(seen[1].contains(r#""x""#));
 }
+
+#[tokio::test]
+async fn ccr_compression_does_not_add_unhandled_retrieve_tool() {
+    let _env = isolated_proxy_env().await;
+    // The model calls `headroom_retrieve`. The proxy has no handler for that
+    // call, so whatever tool the request declares is what the client runs.
+    const RETRIEVE_TOOL_USE: &str = concat!(
+        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 119\r\n",
+        "connection: close\r\n\r\n",
+        r#"{"type":"message","role":"assistant","content":[{"type":"tool_use","id":"tu_r","name":"headroom_retrieve","input":{}}]}"#
+    );
+    let (addr, seen) = spawn_sequence(vec![RETRIEVE_TOOL_USE]).await;
+    let app = build_router(test_state(&format!("http://{addr}")));
+
+    let blob = "Abc123+/".repeat(150);
+    let rows = serde_json::json!([
+        {"id": 0, "msg": "plain object zero"},
+        {"id": 1, "msg": "plain object one"},
+        {"id": 2, "msg": "plain object two"},
+        {"id": 3, "msg": "plain object three"},
+        {"id": 4, "payload": blob},
+        "plain scalar for mixing"
+    ]);
+    let client_tools = serde_json::json!([
+        {"name": "custom_tool", "input_schema": {"type": "object"}}
+    ]);
+    let body = serde_json::json!({
+        "model": "claude-sonnet-4-5",
+        "tools": client_tools,
+        "messages": [
+            {"role": "user", "content": "please summarize"},
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "tu_1", "name": "custom_tool", "input": {}}
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "tu_1", "content": rows.to_string()}
+            ]},
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "next"},
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "final"}
+        ]
+    });
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/messages")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let returned: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        returned["content"][0]["name"],
+        serde_json::json!("headroom_retrieve"),
+        "the retrieve call reaches the client unhandled"
+    );
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    let (_, forwarded_body) = seen[0].split_once("\r\n\r\n").unwrap();
+    let forwarded: serde_json::Value = serde_json::from_str(forwarded_body).unwrap();
+    assert!(
+        forwarded_body.contains("<<ccr:"),
+        "the request must have been compressed with a CCR marker: {forwarded_body}"
+    );
+    assert_eq!(
+        forwarded["tools"], client_tools,
+        "the proxy must not add a tool it cannot execute, and must keep the client's tools (the prompt-cache prefix) unchanged"
+    );
+}
