@@ -1126,4 +1126,48 @@ mod tests {
             other => panic!("array cache key did not resolve: {other:?}"),
         }
     }
+
+    #[test]
+    fn plain_text_crush_marks_and_stashes_original() {
+        let prose: String = (0..40)
+            .map(|i| {
+                format!(
+                    "Paragraph {i} explains how the quarterly roadmap item {i} moves \
+                     through design review and rollout planning. "
+                )
+            })
+            .collect();
+        assert_eq!(detect_content_type(&prose), ContentType::PlainText);
+        let body = compressible_anthropic_tool_body(&prose);
+        let store = CompressionStore::open_memory().unwrap();
+        let out = compress_request_body(
+            &body,
+            WireFormat::Anthropic,
+            &compression_test_config(),
+            Some(&store),
+        )
+        .unwrap();
+        let CompressOutcome::Compressed { body, summary } = out else {
+            panic!("expected plain text to be crushed");
+        };
+        assert_eq!(summary.strategies, vec!["text_crusher".to_string()]);
+        let text = body["messages"][2]["content"][0]["content"]
+            .as_str()
+            .unwrap();
+        assert!(text.len() < prose.len());
+        assert!(
+            text.contains("Retrieve more: hash="),
+            "crushed plain text ({} of {} bytes) carries no retrieval marker",
+            text.len(),
+            prose.len()
+        );
+        let hash = headroom_core::ccr::extract_ccr_hash(text).unwrap();
+        assert_eq!(summary.ccr_hashes, vec![hash.clone()]);
+        match store.retrieve_outcome(&hash) {
+            headroom_store::retrieve::RetrieveOutcome::Found(entry) => {
+                assert_eq!(entry.original_content, prose);
+            }
+            other => panic!("text marker did not resolve: {other:?}"),
+        }
+    }
 }
