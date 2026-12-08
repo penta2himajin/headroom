@@ -1054,6 +1054,41 @@ mod tests {
     }
 
     #[test]
+    fn claude_code_web_tool_results_never_compressed() {
+        let rows: Vec<Value> = (0..80)
+            .map(|i| json!({"id": i, "title": "same shape", "url": format!("https://example.com/{i}")}))
+            .collect();
+        let text = serde_json::to_string_pretty(&rows).unwrap();
+        let body = compressible_anthropic_tool_body(&text);
+        // Control: the same result from a non-excluded tool passes every gate.
+        let out = compress_request_body(
+            &body,
+            WireFormat::Anthropic,
+            &compression_test_config(),
+            None,
+        )
+        .unwrap();
+        assert!(matches!(out, CompressOutcome::Compressed { .. }));
+
+        let compressed: Vec<&str> = ["WebFetch", "WebSearch"]
+            .into_iter()
+            .filter(|name| {
+                let mut body = body.clone();
+                body["messages"][1]["content"][0]["name"] = json!(name);
+                let out = compress_request_body(
+                    &body,
+                    WireFormat::Anthropic,
+                    &compression_test_config(),
+                    None,
+                )
+                .unwrap();
+                matches!(out, CompressOutcome::Compressed { .. })
+            })
+            .collect();
+        assert!(compressed.is_empty(), "compressed: {compressed:?}");
+    }
+
+    #[test]
     fn multibyte_cjk_at_error_probe_boundary_does_not_panic() {
         let cjk = "あ".repeat(1000);
         assert!(cjk.len() > 2000);
