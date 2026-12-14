@@ -15,7 +15,7 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::{any, get, post};
-use axum::Router;
+use axum::{Extension, Router};
 use headroom_store::ccr::{CompressionStore, StoreConfig};
 use headroom_store::ledger::{aggregate, SavingsEvent, SavingsLedger};
 use headroom_store::retrieve::RetrieveOutcome;
@@ -188,6 +188,9 @@ pub fn build_router_with_body_limits(
         .route("/v1/chat/completions", post(openai_handler))
         .route("/chat/completions", post(openai_handler))
         .route("/v1/responses", post(responses_handler))
+        .route("/xai/v1/responses", post(responses_handler))
+        .route("/grok/v1/responses", post(responses_handler))
+        .route("/chatgpt/responses", post(responses_handler))
         .route("/v1/codex/responses", post(responses_handler))
         .route("/p/{project}/v1/messages", post(anthropic_project_handler))
         .route(
@@ -210,6 +213,7 @@ pub fn build_router_with_body_limits(
         .route("/p/{project}/{*rest}", any(project_passthrough))
         .fallback(any(passthrough))
         .layer(DefaultBodyLimit::max(max_body_bytes))
+        .layer(Extension(ResponsesLimit(max_body_bytes)))
         .merge(control_routes)
         .layer(middleware::from_fn(security_middleware))
         .with_state(state)
@@ -590,20 +594,39 @@ async fn openai_project_handler(
     .await
 }
 
+#[derive(Clone, Copy)]
+struct ResponsesLimit(usize);
+
 async fn responses_handler(
     State(state): State<SharedState>,
+    Extension(limit): Extension<ResponsesLimit>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
-    body: axum::body::Bytes,
+    body: Bytes,
 ) -> Response {
-    handle_responses_request(state, headers, body, None).await
+    let path = uri.path_and_query().map_or(uri.path(), |pq| pq.as_str());
+    handle_responses_request(state, headers, body, None, path, limit).await
 }
+
 async fn responses_project_handler(
     State(state): State<SharedState>,
+    Extension(limit): Extension<ResponsesLimit>,
     Path(project): Path<String>,
     headers: HeaderMap,
-    body: axum::body::Bytes,
+    body: Bytes,
 ) -> Response {
-    handle_responses_request(state, headers, body, Some(project)).await
+    handle_responses_request(state, headers, body, Some(project), "/v1/responses", limit).await
+}
+
+fn decode_zstd(body: Bytes, limit: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut decoder = zstd::Decoder::with_buffer(body.as_ref())?;
+    decoder.window_log_max(MAX_BODY_BYTES.ilog2())?;
+    let mut decoded = Vec::new();
+    decoder
+        .take((limit as u64).saturating_add(1))
+        .read_to_end(&mut decoded)?;
+    Ok(decoded)
 }
 
 fn now_ms() -> i64 {
@@ -771,6 +794,8 @@ async fn handle_responses_request(
     headers: HeaderMap,
     body: axum::body::Bytes,
     path_project: Option<String>,
+    path: &str,
+    ResponsesLimit(limit): ResponsesLimit,
 ) -> Response {
     state.requests_total.fetch_add(1, Ordering::Relaxed);
     state
@@ -782,22 +807,40 @@ async fn handle_responses_request(
         .and_then(|v| v.to_str().ok())
         .map(sanitize_project)
         .or(path_project);
-    let base_override = match base_override_from_headers(&headers).await {
-        Ok(v) => v,
-        Err(resp) => return *resp,
+    let (base_override, path) = match ValidatedUpstreamBaseUrl::agent_route(path) {
+        Some((base, rest)) => (Some(base), rest),
+        None => match base_override_from_headers(&headers).await {
+            Ok(v) => (v, "/v1/responses"),
+            Err(resp) => return *resp,
+        },
+    };
+    let mut encodings = headers.get_all("content-encoding").iter();
+    let body = match (encodings.next(), encodings.next()) {
+        (None, _) => body,
+        (Some(v), None) if v.as_bytes().eq_ignore_ascii_case(b"identity") => body,
+        (Some(v), None) if v.as_bytes().eq_ignore_ascii_case(b"zstd") => {
+            match tokio::task::spawn_blocking(move || decode_zstd(body, limit)).await {
+                Ok(Ok(decoded)) if decoded.len() <= limit => Bytes::from(decoded),
+                Ok(Ok(_)) => {
+                    return error_response(StatusCode::PAYLOAD_TOO_LARGE, "body too large")
+                }
+                Ok(Err(_)) => return error_response(StatusCode::BAD_REQUEST, "invalid zstd body"),
+                Err(_) => {
+                    return error_response(StatusCode::INTERNAL_SERVER_ERROR, "decoder failed")
+                }
+            }
+        }
+        _ => {
+            return error_response(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "unsupported content encoding",
+            )
+        }
     };
     let mut parsed: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(_) => {
-            return forward_raw(
-                &state,
-                headers,
-                body,
-                Api::OpenAi,
-                "/v1/responses",
-                base_override,
-            )
-            .await
+            return forward_raw(&state, headers, body, Api::OpenAi, path, base_override).await
         }
     };
     let mut transformed = false;
@@ -837,7 +880,7 @@ async fn handle_responses_request(
         .forward_with_base(
             Api::OpenAi,
             Method::POST,
-            "/v1/responses",
+            path,
             &hdrs,
             bytes::Bytes::from(forward_body),
             ForwardOptions {
@@ -1033,9 +1076,12 @@ async fn passthrough(State(state): State<SharedState>, req: Request) -> Response
 async fn passthrough_inner(state: SharedState, req: Request, path_query: String) -> Response {
     let api = select_api(&path_query);
     let method = req.method().clone();
-    let base_override = match base_override_from_headers(req.headers()).await {
-        Ok(v) => v,
-        Err(resp) => return *resp,
+    let (base_override, path) = match ValidatedUpstreamBaseUrl::agent_route(&path_query) {
+        Some((base, rest)) => (Some(base), rest),
+        None => match base_override_from_headers(req.headers()).await {
+            Ok(v) => (v, path_query.as_str()),
+            Err(resp) => return *resp,
+        },
     };
     let headers = header_vec(req.headers());
     // The extractor applies the route's limit and detects LengthLimitError
@@ -1052,7 +1098,7 @@ async fn passthrough_inner(state: SharedState, req: Request, path_query: String)
         .forward_with_base(
             api,
             method,
-            &path_query,
+            path,
             &headers,
             body,
             ForwardOptions {

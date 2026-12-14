@@ -612,3 +612,64 @@ async fn passthrough_returns_400_on_body_read_failure() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn zstd_responses_are_decoded_before_transformation_and_forwarding() {
+    let _env = isolated_proxy_env().await;
+    let (addr, seen) = spawn_sequence(vec![json_response(), json_response()]).await;
+    let app = build_router(test_state(&format!("http://{addr}")));
+    let input = br#"{"input":[{"type":"web_search_call"},{"type":"message","content":"keep"}]}"#;
+    for payload in [&input[..], b"malformed JSON"] {
+        let request = Request::post("/v1/responses")
+            .header("content-encoding", "ZSTD")
+            .header("authorization", "Bearer test")
+            .body(Body::from(zstd::encode_all(payload, 1).unwrap()))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(request).await.unwrap().status(),
+            StatusCode::OK
+        );
+    }
+    let seen = seen.lock().unwrap();
+    for request in seen.iter() {
+        let headers = request.split_once("\r\n\r\n").unwrap().0.to_lowercase();
+        assert!(!headers.contains("content-encoding"));
+        assert!(headers.contains("authorization: bearer test"));
+    }
+    assert!(seen[1].ends_with("\r\n\r\nmalformed JSON"));
+    let body = seen[0].split_once("\r\n\r\n").unwrap().1;
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(body).unwrap(),
+        serde_json::json!({"input":[{"type":"message","content":"keep"}]})
+    );
+}
+
+#[tokio::test]
+async fn responses_reject_oversized_or_corrupt_zstd_before_forwarding() {
+    let _env = isolated_proxy_env().await;
+    let app = build_router_with_body_limits(test_state("http://127.0.0.1:1"), 64, 128);
+    let oversized = zstd::encode_all(&[b'a'; 129][..], 1).unwrap();
+    assert!(oversized.len() < 128);
+    for path in [
+        "/v1/responses",
+        "/p/test/v1/codex/responses",
+        "/chatgpt/responses",
+        "/xai/v1/responses",
+        "/grok/v1/responses",
+    ] {
+        for (data, expected) in [
+            (oversized.clone(), StatusCode::PAYLOAD_TOO_LARGE),
+            (b"invalid".to_vec(), StatusCode::BAD_REQUEST),
+        ] {
+            let request = Request::post(path)
+                .header("content-encoding", "zstd")
+                .body(Body::from(data))
+                .unwrap();
+            assert_eq!(
+                app.clone().oneshot(request).await.unwrap().status(),
+                expected,
+                "{path}"
+            );
+        }
+    }
+}

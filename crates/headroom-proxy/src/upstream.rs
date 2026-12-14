@@ -270,6 +270,19 @@ pub struct ValidatedUpstreamBaseUrl {
 }
 
 impl ValidatedUpstreamBaseUrl {
+    /// Keep auxiliary requests (models, compact, etc.) on the same host as
+    /// responses. Falling back to the default API would leak credentials.
+    pub(crate) fn agent_route(path: &str) -> Option<(Self, &str)> {
+        let (prefix, rest) = path.strip_prefix('/')?.split_once('/')?;
+        let base = match prefix {
+            "xai" => "https://api.x.ai",
+            "grok" => "https://cli-chat-proxy.grok.com",
+            "chatgpt" => "https://chatgpt.com/backend-api/codex",
+            _ => return None,
+        };
+        Some((Self::new(base.into(), None), rest))
+    }
+
     fn new(base_url: String, dns_pin: Option<DnsPin>) -> Self {
         Self { base_url, dns_pin }
     }
@@ -510,6 +523,30 @@ mod tests {
             out,
             vec![("authorization".to_string(), "Bearer key".to_string())]
         );
+    }
+
+    #[test]
+    fn agent_routes_keep_responses_and_auxiliary_requests_on_their_provider() {
+        for (path, expected) in [
+            ("/xai/v1/responses", "https://api.x.ai/v1/responses"),
+            ("/xai/v1/api-key", "https://api.x.ai/v1/api-key"),
+            (
+                "/grok/v1/responses",
+                "https://cli-chat-proxy.grok.com/v1/responses",
+            ),
+            (
+                "/chatgpt/responses",
+                "https://chatgpt.com/backend-api/codex/responses",
+            ),
+            (
+                "/chatgpt/models?client_version=1",
+                "https://chatgpt.com/backend-api/codex/models?client_version=1",
+            ),
+        ] {
+            let (base, rest) = ValidatedUpstreamBaseUrl::agent_route(path).unwrap();
+            assert_eq!(join_base_and_path(base.as_str(), rest), expected);
+        }
+        assert!(ValidatedUpstreamBaseUrl::agent_route("/v1/responses").is_none());
     }
 
     #[test]
