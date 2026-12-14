@@ -807,7 +807,7 @@ async fn handle_responses_request(
         .and_then(|v| v.to_str().ok())
         .map(sanitize_project)
         .or(path_project);
-    let (base_override, path) = match ValidatedUpstreamBaseUrl::agent_route(path) {
+    let (base_override, path) = match state.upstream.agent_route(path) {
         Some((base, rest)) => (Some(base), rest),
         None => match base_override_from_headers(&headers).await {
             Ok(v) => (v, "/v1/responses"),
@@ -1076,7 +1076,7 @@ async fn passthrough(State(state): State<SharedState>, req: Request) -> Response
 async fn passthrough_inner(state: SharedState, req: Request, path_query: String) -> Response {
     let api = select_api(&path_query);
     let method = req.method().clone();
-    let (base_override, path) = match ValidatedUpstreamBaseUrl::agent_route(&path_query) {
+    let (base_override, path) = match state.upstream.agent_route(&path_query) {
         Some((base, rest)) => (Some(base), rest),
         None => match base_override_from_headers(req.headers()).await {
             Ok(v) => (v, path_query.as_str()),

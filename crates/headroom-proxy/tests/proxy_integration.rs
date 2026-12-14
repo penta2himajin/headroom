@@ -6,7 +6,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use headroom_proxy::compress_request::RequestCompressConfig;
 use headroom_proxy::server::{build_router, build_router_with_body_limits, ProxyState};
-use headroom_proxy::upstream::{ForwardOptions, Upstream};
+use headroom_proxy::upstream::{AgentBases, ForwardOptions, Upstream};
 use headroom_store::ccr::CompressionStore;
 use headroom_store::ledger::SavingsLedger;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -71,6 +71,10 @@ async fn isolated_proxy_env() -> EnvGuard {
 }
 
 fn test_state(upstream: &str) -> Arc<ProxyState> {
+    state_with(Upstream::new(upstream.into(), upstream.into()).unwrap())
+}
+
+fn state_with(upstream: Upstream) -> Arc<ProxyState> {
     let ledger_path = std::env::temp_dir().join(format!(
         "headroom-proxy-test-{}-{}.jsonl",
         std::process::id(),
@@ -81,7 +85,7 @@ fn test_state(upstream: &str) -> Arc<ProxyState> {
     ));
     Arc::new(ProxyState {
         config: RequestCompressConfig::default(),
-        upstream: Upstream::new(upstream.into(), upstream.into()).unwrap(),
+        upstream,
         store: Some(CompressionStore::open_memory().unwrap()),
         ledger: SavingsLedger::open(ledger_path),
         started: std::time::Instant::now(),
@@ -669,6 +673,103 @@ async fn responses_reject_oversized_or_corrupt_zstd_before_forwarding() {
                 app.clone().oneshot(request).await.unwrap().status(),
                 expected,
                 "{path}"
+            );
+        }
+    }
+}
+
+/// Mock upstreams: `openai`/`anthropic` default, plus one per agent route.
+struct AgentMocks {
+    default: Arc<Mutex<Vec<String>>>,
+    xai: Arc<Mutex<Vec<String>>>,
+    grok: Arc<Mutex<Vec<String>>>,
+    chatgpt: Arc<Mutex<Vec<String>>>,
+    state: Arc<ProxyState>,
+}
+
+/// Every mock answers at most one request; tests assert which one saw it.
+async fn agent_mocks() -> AgentMocks {
+    let (default, default_seen) = spawn_sequence(vec![json_response()]).await;
+    let (xai, xai_seen) = spawn_sequence(vec![json_response()]).await;
+    let (grok, grok_seen) = spawn_sequence(vec![json_response()]).await;
+    let (chatgpt, chatgpt_seen) = spawn_sequence(vec![json_response()]).await;
+    let upstream = Upstream::new(format!("http://{default}"), format!("http://{default}"))
+        .unwrap()
+        .with_agent_bases(AgentBases {
+            xai: format!("http://{xai}"),
+            grok: format!("http://{grok}"),
+            chatgpt: format!("http://{chatgpt}/backend-api/codex"),
+        });
+    AgentMocks {
+        default: default_seen,
+        xai: xai_seen,
+        grok: grok_seen,
+        chatgpt: chatgpt_seen,
+        state: state_with(upstream),
+    }
+}
+
+#[tokio::test]
+async fn grok_auxiliary_requests_reach_grok_and_ignore_base_url_override() {
+    let env = isolated_proxy_env().await;
+    env.set_var("HEADROOM_ALLOW_PRIVATE_UPSTREAM", "1");
+    let mocks = agent_mocks().await;
+    let (override_addr, override_seen) = spawn_sequence(vec![json_response()]).await;
+    let request = Request::get("/grok/v1/settings")
+        .header("x-headroom-base-url", format!("http://{override_addr}"))
+        .header("authorization", "Bearer grok-login")
+        .body(Body::empty())
+        .unwrap();
+    let resp = build_router(Arc::clone(&mocks.state)).oneshot(request).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let grok = mocks.grok.lock().unwrap();
+    assert_eq!(grok.len(), 1);
+    assert!(grok[0].starts_with("GET /v1/settings "), "{}", grok[0]);
+    let head = grok[0].to_lowercase();
+    assert!(head.contains("authorization: bearer grok-login"));
+    assert!(!head.contains("x-headroom-base-url"));
+    assert!(override_seen.lock().unwrap().is_empty());
+    assert!(mocks.default.lock().unwrap().is_empty());
+    assert!(mocks.xai.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn chatgpt_responses_reach_chatgpt_decoded() {
+    let _env = isolated_proxy_env().await;
+    let mocks = agent_mocks().await;
+    let request = Request::post("/chatgpt/responses")
+        .header("content-encoding", "zstd")
+        .header("chatgpt-account-id", "acct")
+        .body(Body::from(zstd::encode_all(&br#"{"input":[]}"#[..], 1).unwrap()))
+        .unwrap();
+    let resp = build_router(Arc::clone(&mocks.state)).oneshot(request).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let chatgpt = mocks.chatgpt.lock().unwrap();
+    assert_eq!(chatgpt.len(), 1);
+    assert!(chatgpt[0].starts_with("POST /backend-api/codex/responses "), "{}", chatgpt[0]);
+    let (head, body) = chatgpt[0].split_once("\r\n\r\n").unwrap();
+    assert!(!head.to_lowercase().contains("content-encoding"));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(body).unwrap(),
+        serde_json::json!({"input":[]})
+    );
+    assert!(mocks.default.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn responses_reject_gzip_and_stacked_encodings() {
+    let _env = isolated_proxy_env().await;
+    let app = build_router(test_state("http://127.0.0.1:1"));
+    for path in ["/v1/responses", "/chatgpt/responses", "/grok/v1/responses"] {
+        for encoding in ["gzip", "zstd, gzip"] {
+            let request = Request::post(path)
+                .header("content-encoding", encoding)
+                .body(Body::from("{}"))
+                .unwrap();
+            assert_eq!(
+                app.clone().oneshot(request).await.unwrap().status(),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "{path} {encoding}"
             );
         }
     }

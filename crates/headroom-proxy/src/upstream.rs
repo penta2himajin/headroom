@@ -41,6 +41,26 @@ pub struct Upstream {
     openai_base: String,
     max_retries: u32,
     retry_max_delay_ms: u64,
+    agent_bases: AgentBases,
+}
+
+/// Fixed destinations of the agent routes (`/xai`, `/grok`, `/chatgpt`).
+/// Overridable only so tests can point them at local mocks.
+#[derive(Debug, Clone)]
+pub struct AgentBases {
+    pub xai: String,
+    pub grok: String,
+    pub chatgpt: String,
+}
+
+impl Default for AgentBases {
+    fn default() -> Self {
+        Self {
+            xai: "https://api.x.ai".into(),
+            grok: "https://cli-chat-proxy.grok.com".into(),
+            chatgpt: "https://chatgpt.com/backend-api/codex".into(),
+        }
+    }
 }
 
 impl Upstream {
@@ -55,7 +75,30 @@ impl Upstream {
             openai_base,
             max_retries: env_u32("HEADROOM_UPSTREAM_MAX_RETRIES", 2),
             retry_max_delay_ms: env_u64("HEADROOM_RETRY_MAX_DELAY_MS", 5000),
+            agent_bases: AgentBases::default(),
         })
+    }
+
+    pub fn with_agent_bases(mut self, agent_bases: AgentBases) -> Self {
+        self.agent_bases = agent_bases;
+        self
+    }
+
+    /// Keep auxiliary requests (models, compact, etc.) on the same host as
+    /// responses. Falling back to the default API would leak credentials.
+    pub(crate) fn agent_route<'p>(
+        &self,
+        path: &'p str,
+    ) -> Option<(ValidatedUpstreamBaseUrl, &'p str)> {
+        let path = path.strip_prefix('/')?;
+        let (prefix, rest) = path.split_at(path.find(['/', '?']).unwrap_or(path.len()));
+        let base = match prefix {
+            "xai" => &self.agent_bases.xai,
+            "grok" => &self.agent_bases.grok,
+            "chatgpt" => &self.agent_bases.chatgpt,
+            _ => return None,
+        };
+        Some((ValidatedUpstreamBaseUrl::new(base.clone(), None), rest))
     }
 
     pub fn anthropic_base(&self) -> &str {
@@ -270,20 +313,6 @@ pub struct ValidatedUpstreamBaseUrl {
 }
 
 impl ValidatedUpstreamBaseUrl {
-    /// Keep auxiliary requests (models, compact, etc.) on the same host as
-    /// responses. Falling back to the default API would leak credentials.
-    pub(crate) fn agent_route(path: &str) -> Option<(Self, &str)> {
-        let path = path.strip_prefix('/')?;
-        let (prefix, rest) = path.split_at(path.find(['/', '?']).unwrap_or(path.len()));
-        let base = match prefix {
-            "xai" => "https://api.x.ai",
-            "grok" => "https://cli-chat-proxy.grok.com",
-            "chatgpt" => "https://chatgpt.com/backend-api/codex",
-            _ => return None,
-        };
-        Some((Self::new(base.into(), None), rest))
-    }
-
     fn new(base_url: String, dns_pin: Option<DnsPin>) -> Self {
         Self { base_url, dns_pin }
     }
@@ -528,6 +557,7 @@ mod tests {
 
     #[test]
     fn agent_routes_keep_responses_and_auxiliary_requests_on_their_provider() {
+        let upstream = Upstream::new(String::new(), String::new()).unwrap();
         for (path, expected) in [
             ("/chatgpt", "https://chatgpt.com/backend-api/codex/"),
             ("/grok?check=1", "https://cli-chat-proxy.grok.com/?check=1"),
@@ -546,10 +576,10 @@ mod tests {
                 "https://chatgpt.com/backend-api/codex/models?client_version=1",
             ),
         ] {
-            let (base, rest) = ValidatedUpstreamBaseUrl::agent_route(path).unwrap();
+            let (base, rest) = upstream.agent_route(path).unwrap();
             assert_eq!(join_base_and_path(base.as_str(), rest), expected);
         }
-        assert!(ValidatedUpstreamBaseUrl::agent_route("/v1/responses").is_none());
+        assert!(upstream.agent_route("/v1/responses").is_none());
     }
 
     #[test]
