@@ -61,14 +61,62 @@ fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-fn codex_args(port: u16, chatgpt: bool, args: &[String]) -> Vec<String> {
-    let path = if chatgpt { "chatgpt" } else { "v1" };
+/// Where codex takes its credential from. Decides the provider's auth and
+/// route, so a key or token only ever reaches the upstream that issued it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CodexAuth {
+    /// ChatGPT login: the token belongs to chatgpt.com.
+    ChatGpt,
+    /// API key stored in auth.json.
+    StoredKey,
+    /// No stored credential: codex reads `OPENAI_API_KEY` from the env.
+    EnvKey,
+}
+
+impl CodexAuth {
+    /// Parse `$CODEX_HOME/auth.json` (`None` when the file is absent).
+    fn resolve(force_chatgpt: bool, auth_json: Option<&str>) -> Result<Self> {
+        let stored = match auth_json {
+            None => Self::EnvKey,
+            Some(raw) => {
+                let v: serde_json::Value = serde_json::from_str(raw)
+                    .map_err(|e| anyhow::anyhow!("cannot parse codex auth.json: {e}"))?;
+                if v["OPENAI_API_KEY"].as_str().is_some_and(|k| !k.trim().is_empty()) {
+                    Self::StoredKey
+                } else {
+                    Self::EnvKey
+                }
+            }
+        };
+        Ok(if force_chatgpt { Self::ChatGpt } else { stored })
+    }
+}
+
+fn read_codex_auth() -> Result<Option<String>> {
+    let home = std::env::var_os("CODEX_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::Path::new(&h).join(".codex")));
+    let Some(home) = home else { return Ok(None) };
+    match std::fs::read_to_string(home.join("auth.json")) {
+        Ok(raw) => Ok(Some(raw)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(anyhow::anyhow!("cannot read codex auth.json: {e}")),
+    }
+}
+
+fn codex_args(port: u16, auth: CodexAuth, args: &[String]) -> Vec<String> {
+    let (path, auth) = match auth {
+        CodexAuth::ChatGpt => ("chatgpt", "requires_openai_auth=true"),
+        CodexAuth::StoredKey => ("v1", "requires_openai_auth=true"),
+        CodexAuth::EnvKey => ("v1", r#"env_key="OPENAI_API_KEY""#),
+    };
     let mut overrides = vec![
         "-c".into(),
         r#"model_provider="headroom""#.into(),
         "-c".into(),
         format!(
-            r#"model_providers.headroom={{name="Headroom",base_url="http://127.0.0.1:{port}/{path}",wire_api="responses",requires_openai_auth=true,supports_websockets=false}}"#
+            r#"model_providers.headroom={{name="Headroom",base_url="http://127.0.0.1:{port}/{path}",wire_api="responses",{auth},supports_websockets=false}}"#
         ),
     ];
     overrides.extend_from_slice(args);
@@ -100,18 +148,28 @@ pub fn wrap_with_auth(
     one_m: bool,
     chatgpt: bool,
 ) -> Result<()> {
+    let is_codex = tool.eq_ignore_ascii_case("codex");
+    if chatgpt {
+        anyhow::ensure!(is_codex, "--chatgpt requires codex");
+        anyhow::ensure!(!print_env, "--chatgpt requires command-line options");
+    }
+    let codex_auth = if is_codex && !print_env {
+        Some(CodexAuth::resolve(chatgpt, read_codex_auth()?.as_deref())?)
+    } else {
+        None
+    };
+    let chatgpt = codex_auth == Some(CodexAuth::ChatGpt);
     let mut envs = wrap_envs(tool, port, one_m);
     if chatgpt {
-        anyhow::ensure!(tool.eq_ignore_ascii_case("codex"), "--chatgpt requires codex");
-        anyhow::ensure!(!print_env, "--chatgpt requires command-line options");
         envs.retain(|(key, _)| key != "OPENAI_BASE_URL");
     }
     let overrides;
-    let args = if tool.eq_ignore_ascii_case("codex") && !print_env {
-        overrides = codex_args(port, chatgpt, args);
-        &overrides
-    } else {
-        args
+    let args = match codex_auth {
+        Some(auth) => {
+            overrides = codex_args(port, auth, args);
+            &overrides
+        }
+        None => args,
     };
     if tool.eq_ignore_ascii_case("agy") {
         check_gateway(port, std::env::var("AGY_LLM_GATEWAY_URL").ok().as_deref())?;
@@ -291,8 +349,7 @@ mod tests {
 
     #[test]
     fn chatgpt_uses_http_provider_and_preserves_user_arguments() {
-        assert!(codex_args(9090, false, &[])[3].contains("http://127.0.0.1:9090/v1"));
-        let args = codex_args(9090, true, &["exec".into(), "hello".into()]);
+        let args = codex_args(9090, CodexAuth::ChatGpt, &["exec".into(), "hello".into()]);
         assert_eq!(&args[..3], &["-c", r#"model_provider="headroom""#, "-c"]);
         assert!(args[3].contains("http://127.0.0.1:9090/chatgpt"));
         assert!(args[3].contains("requires_openai_auth=true"));
@@ -300,6 +357,30 @@ mod tests {
         assert_eq!(&args[4..], &["exec", "hello"]);
         assert!(wrap_with_auth("grok", 9090, &[], false, false, true).is_err());
         assert!(wrap_with_auth("codex", 9090, &[], true, false, true).is_err());
+    }
+
+    #[test]
+    fn codex_api_key_auth_follows_the_key_source() {
+        // Env-only key: codex must read OPENAI_API_KEY itself, because
+        // requires_openai_auth sends no Authorization without auth.json.
+        assert_eq!(CodexAuth::resolve(false, None).unwrap(), CodexAuth::EnvKey);
+        assert_eq!(
+            CodexAuth::resolve(false, Some(r#"{"OPENAI_API_KEY":null}"#)).unwrap(),
+            CodexAuth::EnvKey
+        );
+        let env = &codex_args(9090, CodexAuth::EnvKey, &[])[3];
+        assert!(env.contains("http://127.0.0.1:9090/v1"));
+        assert!(env.contains(r#"env_key="OPENAI_API_KEY""#));
+        assert!(!env.contains("requires_openai_auth"));
+
+        let stored = r#"{"auth_mode":"apikey","OPENAI_API_KEY":"sk-test"}"#;
+        assert_eq!(CodexAuth::resolve(false, Some(stored)).unwrap(), CodexAuth::StoredKey);
+        let stored = &codex_args(9090, CodexAuth::StoredKey, &[])[3];
+        assert!(stored.contains("http://127.0.0.1:9090/v1"));
+        assert!(stored.contains("requires_openai_auth=true"));
+        assert!(!stored.contains("env_key"));
+
+        assert!(CodexAuth::resolve(false, Some("not json")).is_err());
     }
 
     #[test]
