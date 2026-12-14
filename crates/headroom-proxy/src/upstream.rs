@@ -273,7 +273,8 @@ impl ValidatedUpstreamBaseUrl {
     /// Keep auxiliary requests (models, compact, etc.) on the same host as
     /// responses. Falling back to the default API would leak credentials.
     pub(crate) fn agent_route(path: &str) -> Option<(Self, &str)> {
-        let (prefix, rest) = path.strip_prefix('/')?.split_once('/')?;
+        let path = path.strip_prefix('/')?;
+        let (prefix, rest) = path.split_at(path.find(['/', '?']).unwrap_or(path.len()));
         let base = match prefix {
             "xai" => "https://api.x.ai",
             "grok" => "https://cli-chat-proxy.grok.com",
@@ -528,6 +529,8 @@ mod tests {
     #[test]
     fn agent_routes_keep_responses_and_auxiliary_requests_on_their_provider() {
         for (path, expected) in [
+            ("/chatgpt", "https://chatgpt.com/backend-api/codex/"),
+            ("/grok?check=1", "https://cli-chat-proxy.grok.com/?check=1"),
             ("/xai/v1/responses", "https://api.x.ai/v1/responses"),
             ("/xai/v1/api-key", "https://api.x.ai/v1/api-key"),
             (
