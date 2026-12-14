@@ -163,7 +163,7 @@ enum Commands {
         /// Enable the Claude 1M-context beta (claude only).
         #[arg(long = "1m")]
         one_m: bool,
-        /// Use Codex with ChatGPT login instead of the OpenAI API.
+        /// Force the Codex ChatGPT route (auto-detected from codex auth.json).
         #[arg(long, conflicts_with = "print_env")]
         chatgpt: bool,
         /// Args passed to the tool.

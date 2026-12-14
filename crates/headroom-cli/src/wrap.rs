@@ -75,20 +75,31 @@ enum CodexAuth {
 
 impl CodexAuth {
     /// Parse `$CODEX_HOME/auth.json` (`None` when the file is absent).
+    /// `--chatgpt` forces the ChatGPT route unless auth.json holds an API-key
+    /// login, whose key must not reach chatgpt.com.
     fn resolve(force_chatgpt: bool, auth_json: Option<&str>) -> Result<Self> {
         let stored = match auth_json {
             None => Self::EnvKey,
             Some(raw) => {
                 let v: serde_json::Value = serde_json::from_str(raw)
                     .map_err(|e| anyhow::anyhow!("cannot parse codex auth.json: {e}"))?;
-                if v["OPENAI_API_KEY"].as_str().is_some_and(|k| !k.trim().is_empty()) {
-                    Self::StoredKey
-                } else {
-                    Self::EnvKey
+                let has_key = v["OPENAI_API_KEY"].as_str().is_some_and(|k| !k.trim().is_empty());
+                match v["auth_mode"].as_str() {
+                    Some(mode) if mode.to_ascii_lowercase().starts_with("chatgpt") => Self::ChatGpt,
+                    // Files written before auth_mode existed: tokens mean login.
+                    None if !has_key && !v["tokens"].is_null() => Self::ChatGpt,
+                    _ if has_key => Self::StoredKey,
+                    _ => Self::EnvKey,
                 }
             }
         };
-        Ok(if force_chatgpt { Self::ChatGpt } else { stored })
+        match (force_chatgpt, stored) {
+            (true, Self::StoredKey) => Err(anyhow::anyhow!(
+                "--chatgpt: codex is logged in with an API key (auth.json); run `codex login` with ChatGPT or drop --chatgpt"
+            )),
+            (true, _) => Ok(Self::ChatGpt),
+            (false, auth) => Ok(auth),
+        }
     }
 }
 
@@ -381,6 +392,19 @@ mod tests {
         assert!(!stored.contains("env_key"));
 
         assert!(CodexAuth::resolve(false, Some("not json")).is_err());
+    }
+
+    #[test]
+    fn codex_chatgpt_login_is_detected_and_forced_only_when_compatible() {
+        let login = r#"{"auth_mode":"chatgpt","OPENAI_API_KEY":null,"tokens":{"access_token":"jwt"}}"#;
+        assert_eq!(CodexAuth::resolve(false, Some(login)).unwrap(), CodexAuth::ChatGpt);
+        // Files written before auth_mode existed carry only tokens.
+        let legacy = r#"{"OPENAI_API_KEY":null,"tokens":{"access_token":"jwt"}}"#;
+        assert_eq!(CodexAuth::resolve(false, Some(legacy)).unwrap(), CodexAuth::ChatGpt);
+        // --chatgpt forces the route, but never over an API-key login.
+        assert_eq!(CodexAuth::resolve(true, None).unwrap(), CodexAuth::ChatGpt);
+        let apikey = r#"{"auth_mode":"apikey","OPENAI_API_KEY":"sk-test"}"#;
+        assert!(CodexAuth::resolve(true, Some(apikey)).is_err());
     }
 
     #[test]
