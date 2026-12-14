@@ -141,21 +141,33 @@ Start `headroom proxy` in one terminal. In another, choose a command for
 your login method. The overrides apply to the child process only.
 
     headroom wrap grok                  # xAI API key or Grok login
-    headroom wrap codex                 # OpenAI API key
-    headroom wrap codex --chatgpt       # ChatGPT login over HTTP
+    headroom wrap codex                 # OpenAI API key or ChatGPT login
     headroom wrap agy                   # OpenAI-compatible gateway
 
 Use `--port 9000` to select another local listener and `--` to separate
 agent arguments, for example `headroom wrap codex --port 9000 -- exec "hello"`.
 
 Codex uses a temporary HTTP provider. Run it through the wrapper directly.
-For Codex, `--print-env` only exports the legacy API base URL and cannot
-supply provider options. It is incompatible with `--chatgpt`.
+The wrapper reads `$CODEX_HOME/auth.json` (default `~/.codex`) to choose the
+route. A ChatGPT login uses the ChatGPT Codex backend (`/chatgpt`). An API
+key stored by `codex login` or set only in `OPENAI_API_KEY` uses `/v1`.
+`--chatgpt` forces the ChatGPT route, for example when credentials live in
+the keyring, and fails if auth.json holds an API-key login. For Codex,
+`--print-env` only exports the legacy API base URL and cannot supply
+provider options. It is incompatible with `--chatgpt`. The proxy sends any
+request that carries a `chatgpt-account-id` header to the ChatGPT backend,
+never to the OpenAI upstream.
 
 Grok uses separate routes for xAI API keys (`/xai/v1`) and Grok login
-(`/grok/v1`). Codex with `--chatgpt` uses the ChatGPT Codex backend
-(`/chatgpt`). These routes have fixed destinations, including for model
-lookups and other auxiliary requests. They ignore `--openai-api-url` and
+(`/grok/v1`). The wrapper sets the xAI route only when `XAI_API_KEY` is
+set, because that override also redirects image, video and voice requests.
+Grok ignores an override when `$GROK_HOME/config.toml` (default `~/.grok`)
+sets the same endpoint under `[endpoints]`. The wrapper therefore refuses to
+run when that file sets `cli_chat_proxy_base_url`, or `xai_api_base_url`
+while `XAI_API_KEY` is set, and names the key to remove.
+
+The `/xai`, `/grok` and `/chatgpt` routes have fixed destinations, including
+for model lookups and other auxiliary requests. They ignore `--openai-api-url` and
 `X-Headroom-Base-URL`. The proxy decompresses zstd Responses requests before
 processing tool outputs and applies the body limit to both representations.
 Other content encodings except identity return HTTP 415 on Responses routes.
