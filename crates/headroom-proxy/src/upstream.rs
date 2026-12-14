@@ -101,7 +101,13 @@ impl Upstream {
             "grok" => (&self.agent_bases.grok, rest),
             "chatgpt" => (&self.agent_bases.chatgpt, rest),
             "v1" if chatgpt_credentials => (&self.agent_bases.chatgpt, rest),
-            _ if chatgpt_credentials => (&self.agent_bases.chatgpt, path),
+            // A client already aimed at the ChatGPT backend path keeps it once.
+            _ if chatgpt_credentials => (
+                &self.agent_bases.chatgpt,
+                path.strip_prefix("/backend-api/codex")
+                    .filter(|rest| rest.is_empty() || rest.starts_with(['/', '?']))
+                    .unwrap_or(path),
+            ),
             _ => return None,
         };
         Some((ValidatedUpstreamBaseUrl::new(base.clone(), None), rest))
@@ -601,6 +607,10 @@ mod tests {
                 "https://chatgpt.com/backend-api/codex/v1beta/x",
             ),
             ("/models", "https://chatgpt.com/backend-api/codex/models"),
+            (
+                "/backend-api/codex/responses",
+                "https://chatgpt.com/backend-api/codex/responses",
+            ),
             ("/xai/v1/responses", "https://api.x.ai/v1/responses"),
         ] {
             let (base, rest) = upstream.agent_route(path, true).unwrap();

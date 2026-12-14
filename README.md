@@ -154,9 +154,9 @@ key stored by `codex login` or set only in `OPENAI_API_KEY` uses `/v1`.
 `--chatgpt` forces the ChatGPT route, for example when credentials live in
 the keyring, and fails if auth.json holds an API-key login. For Codex,
 `--print-env` only exports the legacy API base URL and cannot supply
-provider options. It is incompatible with `--chatgpt`. The proxy sends any
-request that carries a `chatgpt-account-id` header to the ChatGPT backend,
-never to the OpenAI upstream.
+provider options. It is incompatible with `--chatgpt`. The proxy never sends a
+request that carries a `chatgpt-account-id` header to the OpenAI upstream;
+outside the agent routes it goes to the ChatGPT backend.
 
 Grok uses separate routes for xAI API keys (`/xai/v1`) and Grok login
 (`/grok/v1`). The wrapper sets the xAI route only when `XAI_API_KEY` is
