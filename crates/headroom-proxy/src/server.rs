@@ -659,6 +659,21 @@ async fn base_override_from_headers(
         .map_err(|e| Box::new(error_response(StatusCode::BAD_REQUEST, &e)))
 }
 
+/// Pick the upstream for a request. Agent routes and requests carrying
+/// ChatGPT credentials have fixed hosts and ignore `X-Headroom-Base-URL`;
+/// a ChatGPT token sent to OpenAI or an override host would leak.
+async fn resolve_route<'p>(
+    state: &ProxyState,
+    headers: &HeaderMap,
+    path: &'p str,
+) -> Result<(Option<ValidatedUpstreamBaseUrl>, &'p str), Box<Response>> {
+    let chatgpt_credentials = headers.contains_key("chatgpt-account-id");
+    match state.upstream.agent_route(path, chatgpt_credentials) {
+        Some((base, rest)) => Ok((Some(base), rest)),
+        None => Ok((base_override_from_headers(headers).await?, path)),
+    }
+}
+
 async fn handle_provider_request(
     state: SharedState,
     headers: HeaderMap,
@@ -677,13 +692,15 @@ async fn handle_provider_request(
         .map(sanitize_project)
         .or(path_project);
 
-    let base_override = match base_override_from_headers(&headers).await {
-        Ok(v) => v,
+    let (base_override, forward_path) = match resolve_route(&state, &headers, path).await {
+        Ok(route) => route,
         Err(resp) => return *resp,
     };
     let mut parsed: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
-        Err(_) => return forward_raw(&state, headers, body, api, path, base_override).await,
+        Err(_) => {
+            return forward_raw(&state, headers, body, api, forward_path, base_override).await
+        }
     };
     let fallback_stripped = strip_fallback_blocks(&parsed);
     let mut serialized_transformed = fallback_stripped.is_some();
@@ -769,7 +786,7 @@ async fn handle_provider_request(
         .forward_with_base(
             api,
             Method::POST,
-            path,
+            forward_path,
             &hdrs,
             bytes::Bytes::from(forward_body),
             ForwardOptions {
@@ -807,12 +824,16 @@ async fn handle_responses_request(
         .and_then(|v| v.to_str().ok())
         .map(sanitize_project)
         .or(path_project);
-    let (base_override, path) = match state.upstream.agent_route(path) {
-        Some((base, rest)) => (Some(base), rest),
-        None => match base_override_from_headers(&headers).await {
-            Ok(v) => (v, "/v1/responses"),
-            Err(resp) => return *resp,
-        },
+    // Every entry but the agent routes (`/v1/codex/responses`, project
+    // routes) forwards as `/v1/responses`.
+    let path = if state.upstream.agent_route(path, false).is_some() {
+        path
+    } else {
+        "/v1/responses"
+    };
+    let (base_override, path) = match resolve_route(&state, &headers, path).await {
+        Ok(route) => route,
+        Err(resp) => return *resp,
     };
     let mut encodings = headers.get_all("content-encoding").iter();
     let body = match (encodings.next(), encodings.next()) {
@@ -1076,12 +1097,9 @@ async fn passthrough(State(state): State<SharedState>, req: Request) -> Response
 async fn passthrough_inner(state: SharedState, req: Request, path_query: String) -> Response {
     let api = select_api(&path_query);
     let method = req.method().clone();
-    let (base_override, path) = match state.upstream.agent_route(&path_query) {
-        Some((base, rest)) => (Some(base), rest),
-        None => match base_override_from_headers(req.headers()).await {
-            Ok(v) => (v, path_query.as_str()),
-            Err(resp) => return *resp,
-        },
+    let (base_override, path) = match resolve_route(&state, req.headers(), &path_query).await {
+        Ok(route) => route,
+        Err(resp) => return *resp,
     };
     let headers = header_vec(req.headers());
     // The extractor applies the route's limit and detects LengthLimitError
