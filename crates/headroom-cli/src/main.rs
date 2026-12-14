@@ -152,7 +152,7 @@ enum Commands {
     },
     /// Wrap a CLI tool to run through the proxy.
     Wrap {
-        /// Tool to wrap (claude, codex, ...).
+        /// Tool to wrap (claude, codex, grok, agy, ...).
         tool: String,
         /// Proxy port.
         #[arg(short, long, default_value_t = 8787)]
@@ -163,6 +163,9 @@ enum Commands {
         /// Enable the Claude 1M-context beta (claude only).
         #[arg(long = "1m")]
         one_m: bool,
+        /// Use Codex with ChatGPT login instead of the OpenAI API.
+        #[arg(long, conflicts_with = "print_env")]
+        chatgpt: bool,
         /// Args passed to the tool.
         args: Vec<String>,
     },
@@ -499,8 +502,8 @@ async fn main() -> Result<()> {
         Commands::Perf { hours, format } => headroom_cli::perf::run(hours, format),
         Commands::Inspect { last, json } => headroom_cli::inspect::run(last, json),
         Commands::AuditReads { path, json } => headroom_cli::audit_reads::run(path, json),
-        Commands::Wrap { tool, port, print_env, one_m, args } => {
-            headroom_cli::wrap::wrap(&tool, port, &args, print_env, one_m)
+        Commands::Wrap { tool, port, print_env, one_m, chatgpt, args } => {
+            headroom_cli::wrap::wrap_with_auth(&tool, port, &args, print_env, one_m, chatgpt)
         }
         Commands::Unwrap { tool } => headroom_cli::wrap::unwrap(&tool),
         Commands::Install { cmd } => match cmd {
