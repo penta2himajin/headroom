@@ -44,6 +44,14 @@ pub struct Upstream {
     agent_bases: AgentBases,
 }
 
+/// The provider an agent route prefix names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AgentRoute {
+    Xai,
+    Grok,
+    ChatGpt,
+}
+
 /// Fixed destinations of the agent routes (`/xai`, `/grok`, `/chatgpt`).
 /// Overridable only so tests can point them at local mocks.
 #[derive(Debug, Clone)]
@@ -84,33 +92,40 @@ impl Upstream {
         self
     }
 
-    /// Keep auxiliary requests (models, compact, etc.) on the same host as
-    /// responses. Falling back to the default API would leak credentials.
-    /// `chatgpt_credentials` (a `chatgpt-account-id` header) sends any other
-    /// path to the ChatGPT backend with `/v1` removed, as `/v1/responses`
-    /// there is `/responses`.
+    /// Match the agent route prefixes (`/xai`, `/grok`, `/chatgpt`). Every
+    /// request under a prefix, auxiliary ones (models, compact, etc.)
+    /// included, stays on that provider's host; falling back to the default
+    /// API would leak its credentials.
     pub(crate) fn agent_route<'p>(
         &self,
         path: &'p str,
-        chatgpt_credentials: bool,
-    ) -> Option<(ValidatedUpstreamBaseUrl, &'p str)> {
+    ) -> Option<(AgentRoute, ValidatedUpstreamBaseUrl, &'p str)> {
         let trimmed = path.strip_prefix('/')?;
         let (prefix, rest) = trimmed.split_at(trimmed.find(['/', '?']).unwrap_or(trimmed.len()));
-        let (base, rest) = match prefix {
-            "xai" => (&self.agent_bases.xai, rest),
-            "grok" => (&self.agent_bases.grok, rest),
-            "chatgpt" => (&self.agent_bases.chatgpt, rest),
-            "v1" if chatgpt_credentials => (&self.agent_bases.chatgpt, rest),
-            // A client already aimed at the ChatGPT backend path keeps it once.
-            _ if chatgpt_credentials => (
-                &self.agent_bases.chatgpt,
-                path.strip_prefix("/backend-api/codex")
-                    .filter(|rest| rest.is_empty() || rest.starts_with(['/', '?']))
-                    .unwrap_or(path),
-            ),
+        let (route, base) = match prefix {
+            "xai" => (AgentRoute::Xai, &self.agent_bases.xai),
+            "grok" => (AgentRoute::Grok, &self.agent_bases.grok),
+            "chatgpt" => (AgentRoute::ChatGpt, &self.agent_bases.chatgpt),
             _ => return None,
         };
-        Some((ValidatedUpstreamBaseUrl::new(base.clone(), None), rest))
+        Some((
+            route,
+            ValidatedUpstreamBaseUrl::new(base.clone(), None),
+            rest,
+        ))
+    }
+
+    /// Send an OpenAI API path carrying ChatGPT credentials to the ChatGPT
+    /// backend with `/v1` removed, as `/v1/responses` there is `/responses`.
+    pub(crate) fn chatgpt_route<'p>(&self, path: &'p str) -> (ValidatedUpstreamBaseUrl, &'p str) {
+        let rest = path
+            .strip_prefix("/v1")
+            // A client already aimed at the ChatGPT backend path keeps it once.
+            .or_else(|| path.strip_prefix("/backend-api/codex"))
+            .filter(|rest| rest.is_empty() || rest.starts_with(['/', '?']))
+            .unwrap_or(path);
+        let base = ValidatedUpstreamBaseUrl::new(self.agent_bases.chatgpt.clone(), None);
+        (base, rest)
     }
 
     pub fn anthropic_base(&self) -> &str {
@@ -588,10 +603,12 @@ mod tests {
                 "https://chatgpt.com/backend-api/codex/models?client_version=1",
             ),
         ] {
-            let (base, rest) = upstream.agent_route(path, false).unwrap();
+            let (_, base, rest) = upstream.agent_route(path).unwrap();
             assert_eq!(join_base_and_path(base.as_str(), rest), expected);
         }
-        assert!(upstream.agent_route("/v1/responses", false).is_none());
+        for path in ["/v1/responses", "/chatgptx", "/models"] {
+            assert!(upstream.agent_route(path).is_none(), "{path}");
+        }
         for (path, expected) in [
             (
                 "/v1/responses",
@@ -603,17 +620,15 @@ mod tests {
             ),
             ("/v1", "https://chatgpt.com/backend-api/codex/"),
             (
-                "/v1beta/x",
-                "https://chatgpt.com/backend-api/codex/v1beta/x",
+                "/v1/chat/completions",
+                "https://chatgpt.com/backend-api/codex/chat/completions",
             ),
-            ("/models", "https://chatgpt.com/backend-api/codex/models"),
             (
                 "/backend-api/codex/responses",
                 "https://chatgpt.com/backend-api/codex/responses",
             ),
-            ("/xai/v1/responses", "https://api.x.ai/v1/responses"),
         ] {
-            let (base, rest) = upstream.agent_route(path, true).unwrap();
+            let (base, rest) = upstream.chatgpt_route(path);
             assert_eq!(join_base_and_path(base.as_str(), rest), expected, "{path}");
         }
     }

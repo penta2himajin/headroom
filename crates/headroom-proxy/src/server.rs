@@ -32,8 +32,8 @@ use crate::rate_limit::{RateDecision, RateLimiter};
 use crate::session::{session_key, SessionTracker};
 use crate::streaming::SseAccumulator;
 use crate::upstream::{
-    resolve_and_validate_override_url, sanitized_request_headers, Api, ForwardOptions, Upstream,
-    ValidatedUpstreamBaseUrl,
+    resolve_and_validate_override_url, sanitized_request_headers, AgentRoute, Api, ForwardOptions,
+    Upstream, ValidatedUpstreamBaseUrl,
 };
 
 pub type CcrStore = CompressionStore;
@@ -659,17 +659,46 @@ async fn base_override_from_headers(
         .map_err(|e| Box::new(error_response(StatusCode::BAD_REQUEST, &e)))
 }
 
-/// Pick the upstream for a request. Agent routes and requests carrying
-/// ChatGPT credentials have fixed hosts and ignore `X-Headroom-Base-URL`;
-/// a ChatGPT token sent to OpenAI or an override host would leak.
+/// Pick the upstream for a request so each provider's credential reaches
+/// only that provider. Agent routes and requests carrying ChatGPT
+/// credentials have fixed hosts and ignore `X-Headroom-Base-URL`.
 async fn resolve_route<'p>(
     state: &ProxyState,
     headers: &HeaderMap,
+    api: Api,
     path: &'p str,
 ) -> Result<(Option<ValidatedUpstreamBaseUrl>, &'p str), Box<Response>> {
-    let chatgpt_credentials = headers.contains_key("chatgpt-account-id");
-    match state.upstream.agent_route(path, chatgpt_credentials) {
-        Some((base, rest)) => Ok((Some(base), rest)),
+    let has = |name: &str| headers.get(name).is_some_and(|v| !v.is_empty());
+    let chatgpt = has("chatgpt-account-id");
+    let agent = state.upstream.agent_route(path);
+    let route = agent.as_ref().map(|(route, ..)| *route);
+    let refusal = match route {
+        _ if has("x-xai-token-auth") && route != Some(AgentRoute::Grok) => {
+            Some("x-xai-token-auth is accepted only on /grok")
+        }
+        _ if headers.contains_key("chatgpt-account-id") && !chatgpt => {
+            Some("chatgpt-account-id is empty")
+        }
+        Some(AgentRoute::Xai | AgentRoute::Grok) if chatgpt => {
+            Some("ChatGPT credentials cannot go to xAI")
+        }
+        Some(AgentRoute::ChatGpt) if has("authorization") && !chatgpt => {
+            Some("/chatgpt requires chatgpt-account-id; an API key cannot go to ChatGPT")
+        }
+        None if chatgpt && api == Api::Anthropic => {
+            Some("chatgpt-account-id is not accepted on Anthropic routes")
+        }
+        _ => None,
+    };
+    if let Some(message) = refusal {
+        return Err(Box::new(error_response(StatusCode::BAD_REQUEST, message)));
+    }
+    match agent {
+        Some((_, base, rest)) => Ok((Some(base), rest)),
+        None if chatgpt => {
+            let (base, rest) = state.upstream.chatgpt_route(path);
+            Ok((Some(base), rest))
+        }
         None => Ok((base_override_from_headers(headers).await?, path)),
     }
 }
@@ -692,7 +721,7 @@ async fn handle_provider_request(
         .map(sanitize_project)
         .or(path_project);
 
-    let (base_override, forward_path) = match resolve_route(&state, &headers, path).await {
+    let (base_override, forward_path) = match resolve_route(&state, &headers, api, path).await {
         Ok(route) => route,
         Err(resp) => return *resp,
     };
@@ -824,14 +853,14 @@ async fn handle_responses_request(
         .and_then(|v| v.to_str().ok())
         .map(sanitize_project)
         .or(path_project);
-    // Every entry but the agent routes (`/v1/codex/responses`, project
-    // routes) forwards as `/v1/responses`.
-    let path = if state.upstream.agent_route(path, false).is_some() {
+    // Agent routes keep their path; `/v1/codex/responses` and the project
+    // route forward as `/v1/responses`.
+    let path = if state.upstream.agent_route(path).is_some() {
         path
     } else {
         "/v1/responses"
     };
-    let (base_override, path) = match resolve_route(&state, &headers, path).await {
+    let (base_override, path) = match resolve_route(&state, &headers, Api::OpenAi, path).await {
         Ok(route) => route,
         Err(resp) => return *resp,
     };
@@ -1097,7 +1126,7 @@ async fn passthrough(State(state): State<SharedState>, req: Request) -> Response
 async fn passthrough_inner(state: SharedState, req: Request, path_query: String) -> Response {
     let api = select_api(&path_query);
     let method = req.method().clone();
-    let (base_override, path) = match resolve_route(&state, req.headers(), &path_query).await {
+    let (base_override, path) = match resolve_route(&state, req.headers(), api, &path_query).await {
         Ok(route) => route,
         Err(resp) => return *resp,
     };
