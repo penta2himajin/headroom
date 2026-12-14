@@ -188,6 +188,43 @@ pub fn wrap_with_auth(
     one_m: bool,
     chatgpt: bool,
 ) -> Result<()> {
+    let mut cmd = match prepare(tool, port, args, print_env, one_m, chatgpt)? {
+        Launch::Print(lines) => {
+            for line in lines {
+                println!("{line}");
+            }
+            return Ok(());
+        }
+        Launch::Run(cmd) => cmd,
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let err = cmd.exec();
+        Err(anyhow::anyhow!("exec {} failed: {err}", cmd.get_program().to_string_lossy()))
+    }
+    #[cfg(not(unix))]
+    {
+        let status = cmd.status()?;
+        std::process::exit(status.code().unwrap_or(1));
+    }
+}
+
+/// What `wrap` does: print shell lines (`--print-env`) or run the tool.
+enum Launch {
+    Print(Vec<String>),
+    Run(std::process::Command),
+}
+
+/// Everything `wrap_with_auth` decides, without printing or exec'ing.
+fn prepare(
+    tool: &str,
+    port: u16,
+    args: &[String],
+    print_env: bool,
+    one_m: bool,
+    chatgpt: bool,
+) -> Result<Launch> {
     let is_codex = tool.eq_ignore_ascii_case("codex");
     if chatgpt {
         anyhow::ensure!(is_codex, "--chatgpt requires codex");
@@ -227,27 +264,16 @@ pub fn wrap_with_auth(
         }
     }
     if print_env {
-        for (k, v) in &envs {
-            println!("export {k}={}", shell_quote(v));
-        }
-        return Ok(());
+        return Ok(Launch::Print(
+            envs.iter().map(|(k, v)| format!("export {k}={}", shell_quote(v))).collect(),
+        ));
     }
     let program = which_or_fail(tool)?;
     let mut cmd = build_command(&program, args, &envs);
     if chatgpt {
         cmd.env_remove("OPENAI_BASE_URL");
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        let err = cmd.exec();
-        Err(anyhow::anyhow!("exec {program} failed: {err}"))
-    }
-    #[cfg(not(unix))]
-    {
-        let status = cmd.status()?;
-        std::process::exit(status.code().unwrap_or(1));
-    }
+    Ok(Launch::Run(cmd))
 }
 
 /// Remove proxy env overrides (prints the unset lines).
