@@ -135,6 +135,42 @@ Client wiring (same as Python headroom):
     export ANTHROPIC_BASE_URL=http://127.0.0.1:8787
     export OPENAI_BASE_URL=http://127.0.0.1:8787/v1
 
+### Run an agent through the proxy
+
+Start `headroom proxy` in one terminal. In another, choose a command for
+your login method. The overrides apply to the child process only.
+
+    headroom wrap grok                  # xAI API key or Grok login
+    headroom wrap codex                 # OpenAI API key
+    headroom wrap codex --chatgpt       # ChatGPT login over HTTP
+    headroom wrap agy                   # OpenAI-compatible gateway
+
+Use `--port 9000` to select another local listener and `--` to separate
+agent arguments, for example `headroom wrap codex --port 9000 -- exec "hello"`.
+
+Codex uses a temporary HTTP provider. Run it through the wrapper directly.
+For Codex, `--print-env` only exports the legacy API base URL and cannot
+supply provider options. It is incompatible with `--chatgpt`.
+
+Grok uses separate routes for xAI API keys (`/xai/v1`) and Grok login
+(`/grok/v1`). Codex with `--chatgpt` uses the ChatGPT Codex backend
+(`/chatgpt`). These routes have fixed destinations, including for model
+lookups and other auxiliary requests. They ignore `--openai-api-url` and
+`X-Headroom-Base-URL`. The proxy decompresses zstd Responses requests before
+processing tool outputs and applies the body limit to both representations.
+Other content encodings except identity return HTTP 415 on Responses routes.
+Grok's Chat Completions fallback passes through without compression.
+
+For Antigravity CLI, set `AGY_LLM_GATEWAY_API_KEY` and
+`AGY_LLM_GATEWAY_MODELS` (comma-separated model IDs) for the proxy's
+OpenAI upstream. The default upstream is `https://api.openai.com`.
+To use a different gateway, start a dedicated listener with
+`headroom proxy --port 9000 --openai-api-url https://gateway.example/v1`
+and run `headroom wrap agy --port 9000`. Verify the upstream before supplying
+a key. If the shell already points `AGY_LLM_GATEWAY_URL` at another gateway,
+the wrapper refuses to redirect the key. The wrapper uses the [OpenAI Chat Completions gateway protocol](https://docs.cloud.google.com/gemini/enterprise/docs/ai-developer-tools/connect-enterprise-gateway).
+It does not use Google OAuth or the native Gemini protocol.
+
 ## Tests
 
     cargo test --workspace          # full unit + integration suite
