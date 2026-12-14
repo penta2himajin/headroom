@@ -587,10 +587,19 @@ mod tests {
         }
         assert!(upstream.agent_route("/v1/responses", false).is_none());
         for (path, expected) in [
-            ("/v1/responses", "https://chatgpt.com/backend-api/codex/responses"),
-            ("/v1/models?x=1", "https://chatgpt.com/backend-api/codex/models?x=1"),
+            (
+                "/v1/responses",
+                "https://chatgpt.com/backend-api/codex/responses",
+            ),
+            (
+                "/v1/models?x=1",
+                "https://chatgpt.com/backend-api/codex/models?x=1",
+            ),
             ("/v1", "https://chatgpt.com/backend-api/codex/"),
-            ("/v1beta/x", "https://chatgpt.com/backend-api/codex/v1beta/x"),
+            (
+                "/v1beta/x",
+                "https://chatgpt.com/backend-api/codex/v1beta/x",
+            ),
             ("/models", "https://chatgpt.com/backend-api/codex/models"),
             ("/xai/v1/responses", "https://api.x.ai/v1/responses"),
         ] {

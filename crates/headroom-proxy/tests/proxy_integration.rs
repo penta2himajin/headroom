@@ -720,7 +720,10 @@ async fn grok_auxiliary_requests_reach_grok_and_ignore_base_url_override() {
         .header("authorization", "Bearer grok-login")
         .body(Body::empty())
         .unwrap();
-    let resp = build_router(Arc::clone(&mocks.state)).oneshot(request).await.unwrap();
+    let resp = build_router(Arc::clone(&mocks.state))
+        .oneshot(request)
+        .await
+        .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let grok = mocks.grok.lock().unwrap();
     assert_eq!(grok.len(), 1);
@@ -740,13 +743,22 @@ async fn chatgpt_responses_reach_chatgpt_decoded() {
     let request = Request::post("/chatgpt/responses")
         .header("content-encoding", "zstd")
         .header("chatgpt-account-id", "acct")
-        .body(Body::from(zstd::encode_all(&br#"{"input":[]}"#[..], 1).unwrap()))
+        .body(Body::from(
+            zstd::encode_all(&br#"{"input":[]}"#[..], 1).unwrap(),
+        ))
         .unwrap();
-    let resp = build_router(Arc::clone(&mocks.state)).oneshot(request).await.unwrap();
+    let resp = build_router(Arc::clone(&mocks.state))
+        .oneshot(request)
+        .await
+        .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let chatgpt = mocks.chatgpt.lock().unwrap();
     assert_eq!(chatgpt.len(), 1);
-    assert!(chatgpt[0].starts_with("POST /backend-api/codex/responses "), "{}", chatgpt[0]);
+    assert!(
+        chatgpt[0].starts_with("POST /backend-api/codex/responses "),
+        "{}",
+        chatgpt[0]
+    );
     let (head, body) = chatgpt[0].split_once("\r\n\r\n").unwrap();
     assert!(!head.to_lowercase().contains("content-encoding"));
     assert_eq!(
@@ -780,33 +792,58 @@ async fn chatgpt_credentials_never_reach_the_openai_upstream() {
     let env = isolated_proxy_env().await;
     env.set_var("HEADROOM_ALLOW_PRIVATE_UPSTREAM", "1");
     for (method, path, expected) in [
-        ("POST", "/v1/responses", "POST /backend-api/codex/responses "),
-        ("POST", "/p/demo/v1/responses", "POST /backend-api/codex/responses "),
-        ("POST", "/v1/codex/responses", "POST /backend-api/codex/responses "),
-        ("GET", "/v1/models?client_version=1", "GET /backend-api/codex/models?client_version=1 "),
+        (
+            "POST",
+            "/v1/responses",
+            "POST /backend-api/codex/responses ",
+        ),
+        (
+            "POST",
+            "/p/demo/v1/responses",
+            "POST /backend-api/codex/responses ",
+        ),
+        (
+            "POST",
+            "/v1/codex/responses",
+            "POST /backend-api/codex/responses ",
+        ),
+        (
+            "GET",
+            "/v1/models?client_version=1",
+            "GET /backend-api/codex/models?client_version=1 ",
+        ),
         ("GET", "/p/demo/v1/models", "GET /backend-api/codex/models "),
     ] {
-      for with_override in [false, true] {
-        let mocks = agent_mocks().await;
-        let (override_addr, override_seen) = spawn_sequence(vec![json_response()]).await;
-        let mut request = Request::builder()
-            .method(method)
-            .uri(path)
-            .header("authorization", "Bearer chatgpt-jwt")
-            .header("chatgpt-account-id", "acct");
-        if with_override {
-            request = request.header("x-headroom-base-url", format!("http://{override_addr}"));
+        for with_override in [false, true] {
+            let mocks = agent_mocks().await;
+            let (override_addr, override_seen) = spawn_sequence(vec![json_response()]).await;
+            let mut request = Request::builder()
+                .method(method)
+                .uri(path)
+                .header("authorization", "Bearer chatgpt-jwt")
+                .header("chatgpt-account-id", "acct");
+            if with_override {
+                request = request.header("x-headroom-base-url", format!("http://{override_addr}"));
+            }
+            let request = request
+                .body(Body::from(if method == "POST" { "{}" } else { "" }))
+                .unwrap();
+            let resp = build_router(Arc::clone(&mocks.state))
+                .oneshot(request)
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{path}");
+            assert!(
+                mocks.default.lock().unwrap().is_empty(),
+                "{path} reached OpenAI"
+            );
+            assert!(
+                override_seen.lock().unwrap().is_empty(),
+                "{path} reached the override"
+            );
+            let chatgpt = mocks.chatgpt.lock().unwrap();
+            assert_eq!(chatgpt.len(), 1, "{path}");
+            assert!(chatgpt[0].starts_with(expected), "{path}: {}", chatgpt[0]);
         }
-        let request = request
-            .body(Body::from(if method == "POST" { "{}" } else { "" }))
-            .unwrap();
-        let resp = build_router(Arc::clone(&mocks.state)).oneshot(request).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::OK, "{path}");
-        assert!(mocks.default.lock().unwrap().is_empty(), "{path} reached OpenAI");
-        assert!(override_seen.lock().unwrap().is_empty(), "{path} reached the override");
-        let chatgpt = mocks.chatgpt.lock().unwrap();
-        assert_eq!(chatgpt.len(), 1, "{path}");
-        assert!(chatgpt[0].starts_with(expected), "{path}: {}", chatgpt[0]);
-      }
     }
 }
