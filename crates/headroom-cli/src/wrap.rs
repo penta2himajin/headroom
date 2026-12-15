@@ -106,7 +106,7 @@ impl CodexAuth {
     }
 
     /// The login auth.json records (`None`: no credential). Errors name
-    /// only positions and modes, never the file's values.
+    /// only positions, never the file's values.
     fn from_auth_json(raw: &str, force_chatgpt: bool) -> Result<Option<Self>> {
         let v: serde_json::Value = serde_json::from_str(raw).map_err(|e| {
             anyhow::anyhow!("cannot parse codex auth.json at line {} column {}", e.line(), e.column())
@@ -122,9 +122,8 @@ impl CodexAuth {
                 Some("chatgpt" | "chatgptAuthTokens") => Some(Self::ChatGpt),
                 Some("apikey") => Some(Self::ApiKey),
                 _ if force_chatgpt => Some(Self::ChatGpt),
-                mode => anyhow::bail!(
-                    "codex auth.json has auth_mode {}, which headroom cannot route; pass --chatgpt if it is a ChatGPT login",
-                    mode.unwrap_or("(not a string)")
+                _ => anyhow::bail!(
+                    "codex auth.json has an auth_mode headroom cannot route; pass --chatgpt if it is a ChatGPT login"
                 ),
             },
         })
@@ -530,7 +529,7 @@ mod tests {
         for mode in ["agentIdentity", "personalAccessToken", "bedrockApiKey", "chatgpt-invalid"] {
             let json = format!(r#"{{"auth_mode":"{mode}","OPENAI_API_KEY":"sk-test"}}"#);
             let err = route(&json, false).unwrap_err().to_string();
-            assert!(err.contains(mode) && err.contains("--chatgpt"), "{err}");
+            assert!(!err.contains(mode) && err.contains("--chatgpt"), "{err}");
             assert!(route(&json, true).unwrap().contains(CHATGPT), "{mode}");
         }
         assert!(route(r#"{"auth_mode":"apikey","OPENAI_API_KEY":"sk-test"}"#, true).is_err());
