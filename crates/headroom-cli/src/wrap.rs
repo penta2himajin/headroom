@@ -131,15 +131,16 @@ impl CodexAuth {
     }
 }
 
-/// Read `$<home_var>/<file>` (default `~/<dot_dir>/<file>`); `None` when absent.
-fn read_agent_file(home_var: &str, dot_dir: &str, file: &str) -> Result<Option<String>> {
+/// Read `$<home_var>/<file>` (default `~/<dot_dir>/<file>`) with its path;
+/// `None` when absent.
+fn read_agent_file(home_var: &str, dot_dir: &str, file: &str) -> Result<Option<(std::path::PathBuf, String)>> {
     let home = std::env::var_os(home_var)
         .filter(|v| !v.is_empty())
         .map(std::path::PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| std::path::Path::new(&h).join(dot_dir)));
     let Some(path) = home.map(|h| h.join(file)) else { return Ok(None) };
     match std::fs::read_to_string(&path) {
-        Ok(raw) => Ok(Some(raw)),
+        Ok(raw) => Ok(Some((path, raw))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(anyhow::anyhow!("cannot read {}: {e}", path.display())),
     }
@@ -163,21 +164,18 @@ fn codex_args(port: u16, auth: CodexAuth, args: &[String]) -> Vec<String> {
     overrides
 }
 
-/// Fit the grok overrides to the login method and refuse when grok's
-/// config.toml sets an endpoint that wins over the env override.
-/// `config` is the text of `$GROK_HOME/config.toml` (`None` when absent).
-fn grok_overrides(envs: &mut Vec<(String, String)>, config: Option<&str>, has_api_key: bool) -> Result<()> {
-    // The xAI base also redirects image, video and voice requests, so only
-    // API-key users get it.
-    if !has_api_key {
-        envs.retain(|(key, _)| key != "GROK_XAI_API_BASE_URL");
-    }
-    let Some(config) = config else { return Ok(()) };
+/// Refuse when grok's config.toml (`path`, holding `config`) sets an
+/// endpoint that wins over one of the env overrides in `envs`.
+fn check_grok_config(envs: &[(String, String)], path: &std::path::Path, config: &str) -> Result<()> {
     // ponytail: a TOML parser, not a line scan, so dotted keys and inline
     // tables (`endpoints.x = ...`, `endpoints = { x = ... }`) are caught too.
-    let table: toml::Table = config
-        .parse()
-        .map_err(|e| anyhow::anyhow!("cannot parse grok config.toml: {e}"))?;
+    let table: toml::Table = config.parse().map_err(|e: toml::de::Error| {
+        // The error's Display quotes the offending line, which may hold a key.
+        let at = e.span().map_or(0, |span| span.start);
+        let line = config[..at].matches('\n').count() + 1;
+        let column = at - config[..at].rfind('\n').map_or(0, |i| i + 1) + 1;
+        anyhow::anyhow!("cannot parse {} at line {line} column {column}", path.display())
+    })?;
     let endpoints = table.get("endpoints").and_then(toml::Value::as_table);
     for (key, env) in [
         ("cli_chat_proxy_base_url", "GROK_CLI_CHAT_PROXY_BASE_URL"),
@@ -260,15 +258,16 @@ fn prepare(
     }
     let env_set = |key: &str| std::env::var(key).is_ok_and(|v| !v.trim().is_empty());
     let codex_auth = if is_codex && !print_env {
-        let auth_json = read_agent_file("CODEX_HOME", ".codex", "auth.json")?;
+        let auth_json = read_agent_file("CODEX_HOME", ".codex", "auth.json")?.map(|(_, raw)| raw);
         Some(CodexAuth::resolve(chatgpt, auth_json.as_deref(), env_set)?)
     } else {
         None
     };
-    let chatgpt = codex_auth == Some(CodexAuth::ChatGpt);
     let mut envs = wrap_envs(tool, port, one_m);
-    if chatgpt {
-        envs.retain(|(key, _)| key != "OPENAI_BASE_URL");
+    // Inherited values the child must not see.
+    let mut unset = Vec::new();
+    if codex_auth == Some(CodexAuth::ChatGpt) {
+        unset.push("OPENAI_BASE_URL");
     }
     let overrides;
     let args = match codex_auth {
@@ -278,9 +277,17 @@ fn prepare(
         }
         None => args,
     };
-    if tool.eq_ignore_ascii_case("grok") {
-        let has_api_key = std::env::var("XAI_API_KEY").is_ok_and(|v| !v.trim().is_empty());
-        grok_overrides(&mut envs, read_agent_file("GROK_HOME", ".grok", "config.toml")?.as_deref(), has_api_key)?;
+    let is_grok = tool.eq_ignore_ascii_case("grok");
+    // The xAI base also redirects image, video and voice requests, so only
+    // API-key users get it.
+    if is_grok && !env_set("XAI_API_KEY") {
+        unset.push("GROK_XAI_API_BASE_URL");
+    }
+    envs.retain(|(key, _)| !unset.contains(&key.as_str()));
+    if is_grok {
+        if let Some((path, config)) = read_agent_file("GROK_HOME", ".grok", "config.toml")? {
+            check_grok_config(&envs, &path, &config)?;
+        }
     }
     if tool.eq_ignore_ascii_case("agy") {
         check_gateway(port, std::env::var("AGY_LLM_GATEWAY_URL").ok().as_deref())?;
@@ -294,14 +301,13 @@ fn prepare(
         }
     }
     if print_env {
-        return Ok(Launch::Print(
-            envs.iter().map(|(k, v)| format!("export {k}={}", shell_quote(v))).collect(),
-        ));
+        let exports = envs.iter().map(|(k, v)| format!("export {k}={}", shell_quote(v)));
+        return Ok(Launch::Print(exports.chain(unset.iter().map(|k| format!("unset {k}"))).collect()));
     }
     let program = which_or_fail(tool)?;
     let mut cmd = build_command(&program, args, &envs);
-    if chatgpt {
-        cmd.env_remove("OPENAI_BASE_URL");
+    for key in unset {
+        cmd.env_remove(key);
     }
     Ok(Launch::Run(cmd))
 }
@@ -441,6 +447,13 @@ mod tests {
         }
     }
 
+    fn printed(tool: &str) -> Vec<String> {
+        match prepare(tool, 9090, &[], true, false, false).unwrap() {
+            Launch::Print(lines) => lines,
+            Launch::Run(_) => unreachable!(),
+        }
+    }
+
     /// The codex provider override; panics when there is none.
     fn provider(cmd: &std::process::Command) -> String {
         cmd.get_args().nth(3).unwrap().to_string_lossy().into_owned()
@@ -527,6 +540,38 @@ mod tests {
     }
 
     #[test]
+    fn grok_login_drops_an_inherited_xai_base() {
+        let _env = AgentEnv::new("grok-login");
+        std::env::set_var("GROK_XAI_API_BASE_URL", "https://elsewhere.example/v1");
+        let cmd = run("grok", false).unwrap();
+        assert_eq!(child_env(&cmd, "GROK_XAI_API_BASE_URL"), Some(None));
+        assert_eq!(
+            child_env(&cmd, "GROK_CLI_CHAT_PROXY_BASE_URL"),
+            Some(Some("http://127.0.0.1:9090/grok/v1".into()))
+        );
+        let lines = printed("grok");
+        assert!(lines.contains(&"unset GROK_XAI_API_BASE_URL".to_string()), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.starts_with("export GROK_XAI_API_BASE_URL")));
+
+        std::env::set_var("XAI_API_KEY", "xai-key");
+        assert_eq!(
+            child_env(&run("grok", false).unwrap(), "GROK_XAI_API_BASE_URL"),
+            Some(Some("http://127.0.0.1:9090/xai/v1".into()))
+        );
+        assert!(printed("grok").contains(&"export GROK_XAI_API_BASE_URL='http://127.0.0.1:9090/xai/v1'".to_string()));
+    }
+
+    #[test]
+    fn grok_config_errors_name_the_position_not_the_text() {
+        let env = AgentEnv::new("grok-config-error");
+        env.write("config.toml", "[auth]\napi_key = \"xai-SECRET-VALUE\n");
+        let err = run("grok", false).unwrap_err().to_string();
+        assert!(!err.contains("SECRET"), "{err}");
+        assert!(err.contains(&env.dir.join("config.toml").display().to_string()), "{err}");
+        assert!(err.contains("line 2"), "{err}");
+    }
+
+    #[test]
     fn unwrap_prints_unset() {
         unwrap("claude").unwrap();
     }
@@ -577,27 +622,13 @@ mod tests {
     }
 
     #[test]
-    fn grok_routes_api_keys_and_login_separately() {
-        let envs = wrap_envs("Grok", 9090, false);
-        let xai = ("GROK_XAI_API_BASE_URL".to_string(), "http://127.0.0.1:9090/xai/v1".to_string());
-        let login = ("GROK_CLI_CHAT_PROXY_BASE_URL".to_string(), "http://127.0.0.1:9090/grok/v1".to_string());
-        // unwrap prints from wrap_envs, so it keeps both keys.
-        assert!(envs.contains(&xai) && envs.contains(&login));
-
-        let mut with_key = envs.clone();
-        grok_overrides(&mut with_key, None, true).unwrap();
-        assert!(with_key.contains(&xai) && with_key.contains(&login));
-        // Login users need only the chat proxy; the xAI base would also
-        // redirect image, video and voice requests.
-        let mut login_only = envs.clone();
-        grok_overrides(&mut login_only, None, false).unwrap();
-        assert!(!login_only.contains(&xai) && login_only.contains(&login));
-    }
-
-    #[test]
     fn grok_refuses_config_endpoints_that_override_the_env() {
         let check = |config: &str, has_key: bool| {
-            grok_overrides(&mut wrap_envs("grok", 9090, false), Some(config), has_key)
+            let mut envs = wrap_envs("grok", 9090, false);
+            if !has_key {
+                envs.retain(|(key, _)| key != "GROK_XAI_API_BASE_URL");
+            }
+            check_grok_config(&envs, std::path::Path::new("config.toml"), config)
         };
         for config in [
             "[endpoints]\ncli_chat_proxy_base_url = \"https://x\"\n",
