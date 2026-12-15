@@ -1042,3 +1042,22 @@ async fn duplicate_credential_headers_are_refused() {
         assert_refused(method, path, &headers).await;
     }
 }
+
+#[tokio::test]
+async fn anthropic_keys_never_reach_chatgpt() {
+    let env = isolated_proxy_env().await;
+    env.set_var("HEADROOM_ALLOW_PRIVATE_UPSTREAM", "1");
+    // codex's ChatGPT login sends Authorization and the account id only.
+    let key = ("x-api-key", "sk-ant-key");
+    for (method, path) in [
+        ("GET", "/v1/models"),
+        ("POST", "/v1/responses"),
+        ("GET", "/chatgpt/models"),
+        ("POST", "/chatgpt/responses"),
+    ] {
+        assert_refused(method, path, &[key, ("chatgpt-account-id", "acct")]).await;
+    }
+    for (method, path) in [("GET", "/chatgpt/models"), ("POST", "/chatgpt/responses")] {
+        assert_refused(method, path, &[key]).await;
+    }
+}

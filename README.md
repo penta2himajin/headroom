@@ -163,9 +163,10 @@ cannot supply provider options. It is incompatible with `--chatgpt`.
 
 The proxy tells a ChatGPT credential apart by its `chatgpt-account-id`
 header; a bearer token alone does not say who issued it. A request with
-that header goes to the ChatGPT backend from OpenAI API paths and is
-refused with HTTP 400 on Anthropic, `/xai` and `/grok` routes. `/chatgpt`
-refuses an `Authorization` header that comes without the account id, and
+that header and no `x-api-key` goes to the ChatGPT backend from OpenAI API
+paths. It is refused with HTTP 400 on Anthropic, `/xai` and `/grok` routes,
+and anywhere it comes with `x-api-key`. `/chatgpt` refuses `x-api-key` and
+an `Authorization` header that comes without the account id, and
 `x-xai-token-auth` is accepted only on `/grok`.
 
 Grok uses separate routes for xAI API keys (`/xai/v1`) and Grok login
