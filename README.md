@@ -148,19 +148,30 @@ Use `--port 9000` to select another local listener and `--` to separate
 agent arguments, for example `headroom wrap codex --port 9000 -- exec "hello"`.
 
 Codex uses a temporary HTTP provider. Run it through the wrapper directly.
-The wrapper reads `$CODEX_HOME/auth.json` (default `~/.codex`) to choose the
-route. A ChatGPT login uses the ChatGPT Codex backend (`/chatgpt`). An API
-key stored by `codex login` or set only in `OPENAI_API_KEY` uses `/v1`.
-`--chatgpt` forces the ChatGPT route, for example when credentials live in
-the keyring, and fails if auth.json holds an API-key login. For Codex,
-`--print-env` only exports the legacy API base URL and cannot supply
-provider options. It is incompatible with `--chatgpt`. The proxy never sends a
-request that carries a `chatgpt-account-id` header to the OpenAI upstream;
-outside the agent routes it goes to the ChatGPT backend.
+The wrapper picks the route from the credential codex will send. A
+non-empty `CODEX_API_KEY` wins, as it does in codex, and uses `/v1`.
+Otherwise the wrapper reads `$CODEX_HOME/auth.json` (default `~/.codex`):
+a ChatGPT login (`auth_mode` `chatgpt` or `chatgptAuthTokens`, or a
+file with tokens and no `auth_mode`) uses the ChatGPT Codex backend
+(`/chatgpt`), and an API-key login uses `/v1`. Other `auth_mode` values
+stop the wrapper unless `--chatgpt` is given. With no stored credential, a key set only in
+`OPENAI_API_KEY` uses `/v1`, and with no credential at all codex logs in
+itself over `/v1`. `--chatgpt` forces the ChatGPT route, for example when
+credentials live in the keyring, and fails when codex would send an API
+key. For Codex, `--print-env` only exports the legacy API base URL and
+cannot supply provider options. It is incompatible with `--chatgpt`.
+
+The proxy tells a ChatGPT credential apart by its `chatgpt-account-id`
+header; a bearer token alone does not say who issued it. A request with
+that header goes to the ChatGPT backend from OpenAI API paths and is
+refused with HTTP 400 on Anthropic, `/xai` and `/grok` routes. `/chatgpt`
+refuses an `Authorization` header that comes without the account id, and
+`x-xai-token-auth` is accepted only on `/grok`.
 
 Grok uses separate routes for xAI API keys (`/xai/v1`) and Grok login
 (`/grok/v1`). The wrapper sets the xAI route only when `XAI_API_KEY` is
-set, because that override also redirects image, video and voice requests.
+set, because that override also redirects image, video and voice requests;
+otherwise it removes an inherited `GROK_XAI_API_BASE_URL`.
 Grok ignores an override when `$GROK_HOME/config.toml` (default `~/.grok`)
 sets the same endpoint under `[endpoints]`. The wrapper therefore refuses to
 run when that file sets `cli_chat_proxy_base_url`, or `xai_api_base_url`
