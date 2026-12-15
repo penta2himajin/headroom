@@ -67,39 +67,67 @@ fn shell_quote(value: &str) -> String {
 enum CodexAuth {
     /// ChatGPT login: the token belongs to chatgpt.com.
     ChatGpt,
-    /// API key stored in auth.json.
-    StoredKey,
-    /// No stored credential: codex reads `OPENAI_API_KEY` from the env.
+    /// An API key codex sends itself, from `CODEX_API_KEY` or auth.json.
+    ApiKey,
+    /// Only `OPENAI_API_KEY` in the env, which codex reads through `env_key`.
     EnvKey,
+    /// No credential yet: codex logs in itself, and the proxy routes a
+    /// ChatGPT token by its `chatgpt-account-id` header.
+    NoCredential,
 }
 
 impl CodexAuth {
-    /// Parse `$CODEX_HOME/auth.json` (`None` when the file is absent).
-    /// `--chatgpt` forces the ChatGPT route unless auth.json holds an API-key
-    /// login, whose key must not reach chatgpt.com.
-    fn resolve(force_chatgpt: bool, auth_json: Option<&str>) -> Result<Self> {
+    /// `auth_json` is `$CODEX_HOME/auth.json` (`None` when absent);
+    /// `env_set(name)` tells whether that env var is non-empty. `--chatgpt`
+    /// forces the ChatGPT route unless codex would send an API key, which
+    /// must not reach chatgpt.com.
+    fn resolve(force_chatgpt: bool, auth_json: Option<&str>, env_set: impl Fn(&str) -> bool) -> Result<Self> {
+        // codex 0.177.4 sends CODEX_API_KEY even over a ChatGPT login.
+        if env_set("CODEX_API_KEY") {
+            anyhow::ensure!(
+                !force_chatgpt,
+                "--chatgpt: codex sends CODEX_API_KEY, which must not reach ChatGPT; unset it or drop --chatgpt"
+            );
+            return Ok(Self::ApiKey);
+        }
         let stored = match auth_json {
-            None => Self::EnvKey,
-            Some(raw) => {
-                let v: serde_json::Value = serde_json::from_str(raw)
-                    .map_err(|e| anyhow::anyhow!("cannot parse codex auth.json: {e}"))?;
-                let has_key = v["OPENAI_API_KEY"].as_str().is_some_and(|k| !k.trim().is_empty());
-                match v["auth_mode"].as_str() {
-                    Some(mode) if mode.to_ascii_lowercase().starts_with("chatgpt") => Self::ChatGpt,
-                    // Files written before auth_mode existed: tokens mean login.
-                    None if !has_key && !v["tokens"].is_null() => Self::ChatGpt,
-                    _ if has_key => Self::StoredKey,
-                    _ => Self::EnvKey,
-                }
-            }
+            Some(raw) => Self::from_auth_json(raw, force_chatgpt)?,
+            None => None,
         };
         match (force_chatgpt, stored) {
-            (true, Self::StoredKey) => Err(anyhow::anyhow!(
+            (true, Some(Self::ApiKey)) => Err(anyhow::anyhow!(
                 "--chatgpt: codex is logged in with an API key (auth.json); run `codex login` with ChatGPT or drop --chatgpt"
             )),
             (true, _) => Ok(Self::ChatGpt),
-            (false, auth) => Ok(auth),
+            (false, Some(auth)) => Ok(auth),
+            (false, None) if env_set("OPENAI_API_KEY") => Ok(Self::EnvKey),
+            (false, None) => Ok(Self::NoCredential),
         }
+    }
+
+    /// The login auth.json records (`None`: no credential). Errors name
+    /// only positions and modes, never the file's values.
+    fn from_auth_json(raw: &str, force_chatgpt: bool) -> Result<Option<Self>> {
+        let v: serde_json::Value = serde_json::from_str(raw).map_err(|e| {
+            anyhow::anyhow!("cannot parse codex auth.json at line {} column {}", e.line(), e.column())
+        })?;
+        anyhow::ensure!(v.is_object(), "codex auth.json is not a JSON object");
+        let has_key = v["OPENAI_API_KEY"].as_str().is_some_and(|k| !k.trim().is_empty());
+        Ok(match v.get("auth_mode") {
+            // Files written before auth_mode existed.
+            None | Some(serde_json::Value::Null) if has_key => Some(Self::ApiKey),
+            None | Some(serde_json::Value::Null) if v["tokens"].is_object() => Some(Self::ChatGpt),
+            None | Some(serde_json::Value::Null) => None,
+            Some(mode) => match mode.as_str() {
+                Some("chatgpt" | "chatgptAuthTokens") => Some(Self::ChatGpt),
+                Some("apikey") => Some(Self::ApiKey),
+                _ if force_chatgpt => Some(Self::ChatGpt),
+                mode => anyhow::bail!(
+                    "codex auth.json has auth_mode {}, which headroom cannot route; pass --chatgpt if it is a ChatGPT login",
+                    mode.unwrap_or("(not a string)")
+                ),
+            },
+        })
     }
 }
 
@@ -120,7 +148,7 @@ fn read_agent_file(home_var: &str, dot_dir: &str, file: &str) -> Result<Option<S
 fn codex_args(port: u16, auth: CodexAuth, args: &[String]) -> Vec<String> {
     let (path, auth) = match auth {
         CodexAuth::ChatGpt => ("chatgpt", "requires_openai_auth=true"),
-        CodexAuth::StoredKey => ("v1", "requires_openai_auth=true"),
+        CodexAuth::ApiKey | CodexAuth::NoCredential => ("v1", "requires_openai_auth=true"),
         CodexAuth::EnvKey => ("v1", r#"env_key="OPENAI_API_KEY""#),
     };
     let mut overrides = vec![
@@ -230,8 +258,10 @@ fn prepare(
         anyhow::ensure!(is_codex, "--chatgpt requires codex");
         anyhow::ensure!(!print_env, "--chatgpt requires command-line options");
     }
+    let env_set = |key: &str| std::env::var(key).is_ok_and(|v| !v.trim().is_empty());
     let codex_auth = if is_codex && !print_env {
-        Some(CodexAuth::resolve(chatgpt, read_agent_file("CODEX_HOME", ".codex", "auth.json")?.as_deref())?)
+        let auth_json = read_agent_file("CODEX_HOME", ".codex", "auth.json")?;
+        Some(CodexAuth::resolve(chatgpt, auth_json.as_deref(), env_set)?)
     } else {
         None
     };
@@ -349,6 +379,153 @@ mod tests {
         dir
     }
 
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    const AGENT_VARS: &[&str] = &[
+        "CODEX_HOME",
+        "GROK_HOME",
+        "CODEX_API_KEY",
+        "OPENAI_API_KEY",
+        "XAI_API_KEY",
+        "GROK_XAI_API_BASE_URL",
+        "PATH",
+    ];
+
+    /// Serializes env access and restores `AGENT_VARS` on drop. Starts with
+    /// them cleared, `CODEX_HOME` and `GROK_HOME` at an empty temp dir, and
+    /// `PATH` holding fake `codex` and `grok` executables.
+    struct AgentEnv {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+        dir: std::path::PathBuf,
+    }
+
+    impl AgentEnv {
+        fn new(name: &str) -> Self {
+            let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let saved = AGENT_VARS.iter().map(|k| (*k, std::env::var_os(k))).collect();
+            let dir = temp_dir(name);
+            for tool in ["codex", "grok"] {
+                std::fs::write(dir.join(tool), "#!/bin/sh\n").unwrap();
+                exec_bit(&dir.join(tool), true);
+            }
+            for key in AGENT_VARS {
+                std::env::remove_var(key);
+            }
+            for key in ["CODEX_HOME", "GROK_HOME", "PATH"] {
+                std::env::set_var(key, &dir);
+            }
+            Self { _lock: lock, saved, dir }
+        }
+
+        fn write(&self, file: &str, text: &str) {
+            std::fs::write(self.dir.join(file), text).unwrap();
+        }
+    }
+
+    impl Drop for AgentEnv {
+        fn drop(&mut self) {
+            for (key, value) in &self.saved {
+                match value {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    fn run(tool: &str, chatgpt: bool) -> Result<std::process::Command> {
+        match prepare(tool, 9090, &["exec".into()], false, false, chatgpt)? {
+            Launch::Run(cmd) => Ok(cmd),
+            Launch::Print(_) => unreachable!(),
+        }
+    }
+
+    /// The codex provider override; panics when there is none.
+    fn provider(cmd: &std::process::Command) -> String {
+        cmd.get_args().nth(3).unwrap().to_string_lossy().into_owned()
+    }
+
+    /// `None`: inherited; `Some(None)`: removed; `Some(Some(v))`: set.
+    fn child_env(cmd: &std::process::Command, key: &str) -> Option<Option<String>> {
+        cmd.get_envs()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+    }
+
+    const V1_CODEX_AUTH: &str = r#"base_url="http://127.0.0.1:9090/v1",wire_api="responses",requires_openai_auth=true"#;
+    const CHATGPT: &str = r#"base_url="http://127.0.0.1:9090/chatgpt",wire_api="responses",requires_openai_auth=true"#;
+    const CHATGPT_LOGIN: &str = r#"{"auth_mode":"chatgpt","OPENAI_API_KEY":null,"tokens":{"access_token":"jwt"}}"#;
+
+    #[test]
+    fn codex_api_key_env_never_takes_the_chatgpt_route() {
+        let env = AgentEnv::new("codex-api-key");
+        // codex sends CODEX_API_KEY over a ChatGPT login, with no account id.
+        env.write("auth.json", CHATGPT_LOGIN);
+        std::env::set_var("CODEX_API_KEY", "sk-codex");
+        let cmd = run("codex", false).unwrap();
+        assert!(provider(&cmd).contains(V1_CODEX_AUTH), "{}", provider(&cmd));
+        assert_eq!(
+            child_env(&cmd, "OPENAI_BASE_URL"),
+            Some(Some("http://127.0.0.1:9090/v1".into()))
+        );
+        let err = run("codex", true).unwrap_err().to_string();
+        assert!(err.contains("CODEX_API_KEY"), "{err}");
+
+        // Without auth.json codex still sends it through requires_openai_auth;
+        // env_key would demand OPENAI_API_KEY instead.
+        std::fs::remove_file(env.dir.join("auth.json")).unwrap();
+        assert!(provider(&run("codex", false).unwrap()).contains(V1_CODEX_AUTH));
+    }
+
+    #[test]
+    fn codex_without_credentials_keeps_its_own_login() {
+        let _env = AgentEnv::new("codex-no-credential");
+        let cmd = run("codex", false).unwrap();
+        assert!(provider(&cmd).contains(V1_CODEX_AUTH), "{}", provider(&cmd));
+        // --chatgpt forces the route when nothing contradicts it.
+        assert!(provider(&run("codex", true).unwrap()).contains(CHATGPT));
+        // An env-only OPENAI_API_KEY is read through env_key, because
+        // requires_openai_auth sends no Authorization without auth.json.
+        std::env::set_var("OPENAI_API_KEY", "sk-env");
+        let env_key = provider(&run("codex", false).unwrap());
+        assert!(env_key.contains(r#"/v1",wire_api="responses",env_key="OPENAI_API_KEY""#), "{env_key}");
+    }
+
+    #[test]
+    fn codex_auth_json_modes_match_exactly() {
+        let env = AgentEnv::new("codex-auth-modes");
+        let route = |json: &str, chatgpt: bool| {
+            env.write("auth.json", json);
+            run("codex", chatgpt).map(|cmd| provider(&cmd))
+        };
+        for (json, expected) in [
+            (CHATGPT_LOGIN, CHATGPT),
+            // codex follows auth_mode over a leftover key.
+            (r#"{"auth_mode":"chatgpt","OPENAI_API_KEY":"sk-old","tokens":{}}"#, CHATGPT),
+            (r#"{"auth_mode":"chatgptAuthTokens"}"#, CHATGPT),
+            (r#"{"auth_mode":"apikey","OPENAI_API_KEY":"sk-test"}"#, V1_CODEX_AUTH),
+            // Files written before auth_mode existed.
+            (r#"{"OPENAI_API_KEY":null,"tokens":{"access_token":"jwt"}}"#, CHATGPT),
+            (r#"{"OPENAI_API_KEY":"sk-test","tokens":{"access_token":"jwt"}}"#, V1_CODEX_AUTH),
+            (r#"{"tokens":false}"#, V1_CODEX_AUTH),
+            (r#"{"OPENAI_API_KEY":null}"#, V1_CODEX_AUTH),
+        ] {
+            let got = route(json, false).unwrap();
+            assert!(got.contains(expected), "{json}: {got}");
+        }
+        for mode in ["agentIdentity", "personalAccessToken", "bedrockApiKey", "chatgpt-invalid"] {
+            let json = format!(r#"{{"auth_mode":"{mode}","OPENAI_API_KEY":"sk-test"}}"#);
+            let err = route(&json, false).unwrap_err().to_string();
+            assert!(err.contains(mode) && err.contains("--chatgpt"), "{err}");
+            assert!(route(&json, true).unwrap().contains(CHATGPT), "{mode}");
+        }
+        assert!(route(r#"{"auth_mode":"apikey","OPENAI_API_KEY":"sk-test"}"#, true).is_err());
+        assert!(route("[]", false).is_err());
+        let err = route(r#"{"OPENAI_API_KEY":"sk-SECRET-VALUE"#, false).unwrap_err().to_string();
+        assert!(!err.contains("sk-SECRET-VALUE"), "{err}");
+    }
+
     #[test]
     fn unwrap_prints_unset() {
         unwrap("claude").unwrap();
@@ -459,43 +636,6 @@ mod tests {
         assert_eq!(&args[4..], &["exec", "hello"]);
         assert!(wrap_with_auth("grok", 9090, &[], false, false, true).is_err());
         assert!(wrap_with_auth("codex", 9090, &[], true, false, true).is_err());
-    }
-
-    #[test]
-    fn codex_api_key_auth_follows_the_key_source() {
-        // Env-only key: codex must read OPENAI_API_KEY itself, because
-        // requires_openai_auth sends no Authorization without auth.json.
-        assert_eq!(CodexAuth::resolve(false, None).unwrap(), CodexAuth::EnvKey);
-        assert_eq!(
-            CodexAuth::resolve(false, Some(r#"{"OPENAI_API_KEY":null}"#)).unwrap(),
-            CodexAuth::EnvKey
-        );
-        let env = &codex_args(9090, CodexAuth::EnvKey, &[])[3];
-        assert!(env.contains("http://127.0.0.1:9090/v1"));
-        assert!(env.contains(r#"env_key="OPENAI_API_KEY""#));
-        assert!(!env.contains("requires_openai_auth"));
-
-        let stored = r#"{"auth_mode":"apikey","OPENAI_API_KEY":"sk-test"}"#;
-        assert_eq!(CodexAuth::resolve(false, Some(stored)).unwrap(), CodexAuth::StoredKey);
-        let stored = &codex_args(9090, CodexAuth::StoredKey, &[])[3];
-        assert!(stored.contains("http://127.0.0.1:9090/v1"));
-        assert!(stored.contains("requires_openai_auth=true"));
-        assert!(!stored.contains("env_key"));
-
-        assert!(CodexAuth::resolve(false, Some("not json")).is_err());
-    }
-
-    #[test]
-    fn codex_chatgpt_login_is_detected_and_forced_only_when_compatible() {
-        let login = r#"{"auth_mode":"chatgpt","OPENAI_API_KEY":null,"tokens":{"access_token":"jwt"}}"#;
-        assert_eq!(CodexAuth::resolve(false, Some(login)).unwrap(), CodexAuth::ChatGpt);
-        // Files written before auth_mode existed carry only tokens.
-        let legacy = r#"{"OPENAI_API_KEY":null,"tokens":{"access_token":"jwt"}}"#;
-        assert_eq!(CodexAuth::resolve(false, Some(legacy)).unwrap(), CodexAuth::ChatGpt);
-        // --chatgpt forces the route, but never over an API-key login.
-        assert_eq!(CodexAuth::resolve(true, None).unwrap(), CodexAuth::ChatGpt);
-        let apikey = r#"{"auth_mode":"apikey","OPENAI_API_KEY":"sk-test"}"#;
-        assert!(CodexAuth::resolve(true, Some(apikey)).is_err());
     }
 
     #[test]
