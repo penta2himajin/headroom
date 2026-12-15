@@ -672,7 +672,17 @@ async fn resolve_route<'p>(
     let chatgpt = has("chatgpt-account-id");
     let agent = state.upstream.agent_route(path);
     let route = agent.as_ref().map(|(route, ..)| *route);
+    // The checks below read the first value; the upstream receives them all.
+    let duplicated = [
+        "authorization",
+        "x-api-key",
+        "chatgpt-account-id",
+        "x-xai-token-auth",
+    ]
+    .into_iter()
+    .any(|name| headers.get_all(name).iter().count() > 1);
     let refusal = match route {
+        _ if duplicated => Some("credential headers must not repeat"),
         _ if has("x-xai-token-auth") && route != Some(AgentRoute::Grok) => {
             Some("x-xai-token-auth is accepted only on /grok")
         }

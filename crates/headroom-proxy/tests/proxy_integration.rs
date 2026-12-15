@@ -1002,3 +1002,43 @@ async fn openai_responses_without_chatgpt_credentials_honor_the_override() {
     assert!(mocks.default.lock().unwrap().is_empty());
     assert!(mocks.chatgpt.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn duplicate_credential_headers_are_refused() {
+    let env = isolated_proxy_env().await;
+    env.set_var("HEADROOM_ALLOW_PRIVATE_UPSTREAM", "1");
+    // Routing reads the first value but the upstream receives every value,
+    // so an empty first copy would smuggle the second past the policy.
+    for (method, path, headers) in [
+        (
+            "POST",
+            "/v1/responses",
+            [("x-xai-token-auth", ""), ("x-xai-token-auth", "grok-token")],
+        ),
+        (
+            "POST",
+            "/chatgpt/responses",
+            [("authorization", ""), ("authorization", "Bearer sk-key")],
+        ),
+        (
+            "POST",
+            "/v1/responses",
+            [
+                ("chatgpt-account-id", "acct"),
+                ("chatgpt-account-id", "acct"),
+            ],
+        ),
+        (
+            "POST",
+            "/v1/messages",
+            [("x-api-key", ""), ("x-api-key", "sk-ant-key")],
+        ),
+        (
+            "GET",
+            "/grok/v1/models",
+            [("x-xai-token-auth", "a"), ("x-xai-token-auth", "b")],
+        ),
+    ] {
+        assert_refused(method, path, &headers).await;
+    }
+}
